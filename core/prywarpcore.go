@@ -228,6 +228,15 @@ func CancelProbe() {
 	}
 }
 
+// WarmupWarpGroup triggers one initial url-test pass on the WARP group even when lazy:true is set,
+// so startup immediately locks onto the fastest healthy node while staying silent during phone sleep.
+func WarmupWarpGroup() {
+	proxies := tunnel.Proxies()
+	if warpProxy, ok := proxies["WARP"]; ok && warpProxy != nil {
+		_ = warpProxy.Unwrap(&C.Metadata{}, true)
+	}
+}
+
 // GetWarpStatusJson returns active WARP node name and delay info as JSON.
 func GetWarpStatusJson() string {
 	proxies := tunnel.Proxies()
@@ -284,20 +293,24 @@ func isLocalFilteredColo(colo string) bool {
 	}
 }
 
-// ProbeWarpTraceJson performs a 4-way real media & exit quality probe directly through WARP:
-// 1) cloudflare.com/cdn-cgi/trace (verifies WARP active + non-local European exit COLO)
-// 2) youtube.com/generate_204 (verifies video service reachability & real latency)
-// 3) i.ytimg.com thumbnail fetch (verifies actual image/media download)
-// 4) telegram.org HEAD (verifies messenger/icons reachability)
-// Returns grade=2 (full pass on all media + European exit), grade=1 (partial fallback), grade=0 (dead).
+// ProbeWarpTraceJson performs a 4-way real media & exit quality probe directly through WARP
+// (backwards-compatible wrapper without extra speed download).
 func ProbeWarpTraceJson(timeoutMs int) string {
+	return ProbeWarpQualityJson(timeoutMs, 0)
+}
+
+// ProbeWarpQualityJson performs a 4-way real media & exit quality probe directly through WARP,
+// plus an optional real throughput sample (speedBytes, e.g. 524288 = 512KB) to detect congested
+// or throttled nodes where video buffering would stall.
+// Returns grade=2 (full media + European exit + healthy speed), grade=1 (partial/slow fallback), grade=0 (dead).
+func ProbeWarpQualityJson(timeoutMs int, speedBytes int) string {
 	if timeoutMs < 2000 {
 		timeoutMs = 5500
 	}
 	proxies := tunnel.Proxies()
 	warpProxy, ok := proxies["WARP"]
 	if !ok || warpProxy == nil {
-		return `{"ok":false,"grade":0,"error":"no WARP group"}`
+		return `{"ok":false,"grade":0,"speedMbps":0,"error":"no WARP group"}`
 	}
 
 	started := time.Now()
@@ -322,10 +335,15 @@ func ProbeWarpTraceJson(timeoutMs int) string {
 		ytMs      = 0
 		ytMediaOk bool
 		tgOk      bool
+		speedMbps = 0.0
 		firstErr  string
 	)
 
-	wg.Add(4)
+	tasks := 4
+	if speedBytes > 0 {
+		tasks = 5
+	}
+	wg.Add(tasks)
 
 	// 1. Cloudflare WARP trace
 	go func() {
@@ -454,6 +472,45 @@ func ProbeWarpTraceJson(timeoutMs int) string {
 		}
 	}()
 
+	// 5. Optional lightweight throughput probe (e.g. 256KB-512KB) to verify real video-buffering speed
+	if speedBytes > 0 {
+		go func() {
+			defer wg.Done()
+			if speedBytes > 1024*1024 {
+				speedBytes = 1024 * 1024
+			}
+			c, err := dialViaWarpTLS(ctx, warpProxy, "speed.cloudflare.com")
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			url := fmt.Sprintf("https://speed.cloudflare.com/__down?bytes=%d&t=%d", speedBytes, time.Now().UnixNano())
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+			req.Header.Set("User-Agent", "PryWarp-Android/1.0")
+			req.Header.Set("Connection", "close")
+			if req.Write(c) != nil {
+				return
+			}
+			resp, err := http.ReadResponse(bufio.NewReaderSize(c, 64*1024), req)
+			if err != nil {
+				return
+			}
+			bodyStart := time.Now()
+			n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, int64(speedBytes)+65536))
+			_ = resp.Body.Close()
+			if resp.StatusCode == 200 && n >= int64(speedBytes/2) {
+				durSec := time.Since(bodyStart).Seconds()
+				if durSec < 0.005 {
+					durSec = 0.005
+				}
+				mbps := (float64(n) * 8.0) / (durSec * 1_000_000.0)
+				resMu.Lock()
+				speedMbps = mbps
+				resMu.Unlock()
+			}
+		}()
+	}
+
 	wg.Wait()
 
 	nodeName := ""
@@ -470,11 +527,14 @@ func ProbeWarpTraceJson(timeoutMs int) string {
 		finalMs = int(time.Since(started).Milliseconds())
 	}
 
+	// If speed was sampled, require >= 4.0 Mbps on the 512KB burst for Grade A (smooth video buffering).
+	speedHealthy := speedBytes <= 0 || speedMbps >= 4.0
+
 	grade := 0
-	if traceOk && ytOk && ytMediaOk && tgOk && !isLocalFilteredColo(colo) {
-		grade = 2 // Grade A: full media + Telegram + non-local exit
+	if traceOk && ytOk && ytMediaOk && tgOk && !isLocalFilteredColo(colo) && speedHealthy {
+		grade = 2 // Grade A: full media + Telegram + non-local exit + healthy speed
 	} else if traceOk && (ytOk || ytMediaOk || tgOk) {
-		grade = 1 // Grade B: fallback-only if no Grade A profile exists
+		grade = 1 // Grade B: slow or partial fallback (used only if no Grade A exists)
 	}
 
 	out, _ := json.Marshal(map[string]any{
@@ -488,6 +548,7 @@ func ProbeWarpTraceJson(timeoutMs int) string {
 		"ytOk":      ytOk,
 		"ytMediaOk": ytMediaOk,
 		"tgOk":      tgOk,
+		"speedMbps": float64(int(speedMbps*10+0.5)) / 10.0,
 		"node":      nodeName,
 		"error":     firstErr,
 	})

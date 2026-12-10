@@ -21,22 +21,22 @@ enum class AwgProfile(
     val i2: String?,
     val isMasque: Boolean = false,
 ) {
-    AUTO("auto", "Авто (подбор лучшего + План Б)", 5, 50, 320, "<r 96>", "<r 48>"),
+    AUTO("auto", "Авто (подбор лучшего)", 5, 50, 320, "<r 96>", "<r 48>"),
     TURBO("turbo", "Быстрый случайный (макс. скорость)", 5, 50, 320, "<r 96>", "<r 48>"),
-    BIGJUNK("bigjunk", "Усиленный (плотный шум)", 8, 100, 800, "<r 128>", "<r 64>"),
-    QUIC("quic", "QUIC-маскировка (мобильные сети)", 6, 64, 420, "<b 0xc000000001><r 64>", "<r 96>"),
-    HYBRID("hybrid", "Гибридный (как в ПК-версии)", 7, 80, 600, "<b 0x000100002112a442><r 12>", "<r 128>"),
-    MASQUE_H2("masque_h2", "План Б — HTTP/2 (TCP:443, резерв)", 0, 0, 0, null, null, isMasque = true);
+    DNS("dns", "DNS-маскировка (быстрый, 4K)", 5, 60, 420, "<b 0xabcd0100000100000000000003777777056170706c6503636f6d0000010001>", "<r 96>"),
+    HYBRID("hybrid", "Гибридный (как в ПК-версии)", 6, 80, 480, "<b 0x000100002112a442><r 12>", "<r 96>"),
+    BIGJUNK("bigjunk", "Усиленный (плотный шум)", 7, 80, 520, "<r 128>", ""),
+    MASQUE_H2("masque_h2", "Резервный HTTP/2 (TCP:443)", 0, 0, 0, null, null, isMasque = true);
 
     companion object {
         fun fromKey(key: String?): AwgProfile = when (key) {
             "stun" -> TURBO
-            "dns" -> QUIC
+            "quic" -> DNS
             else -> entries.firstOrNull { it.key == key } ?: AUTO
         }
 
-        // High-speed pure-random profiles first, then QUIC mimic & hybrid; MASQUE_H2 is automatic Plan B
-        val rotationOrder: List<AwgProfile> = listOf(TURBO, BIGJUNK, QUIC, HYBRID)
+        // All 4 benchmarked 120-142 Mbps UDP profiles; MASQUE_H2 is automatic Plan B over TCP:443
+        val rotationOrder: List<AwgProfile> = listOf(TURBO, DNS, HYBRID, BIGJUNK)
     }
 }
 
@@ -101,6 +101,7 @@ data class TunnelRuntimeState(
     val activeEndpoint: String = "",
     val activeProfile: String = "",
     val latencyMs: Int? = null,
+    val speedMbps: Double? = null,
     val warpColo: String = "",
     val warpIp: String = "",
     val errorMessage: String = "",

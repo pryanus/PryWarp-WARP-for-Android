@@ -46,6 +46,12 @@ class PryWarpRepository(private val context: Context) {
         prefs.edit().putLong(KEY_LAST_UPDATE_CHECK_MS, System.currentTimeMillis()).apply()
     }
 
+    fun isWantConnected(): Boolean = prefs.getBoolean(KEY_WANT_CONNECTED, false)
+
+    fun setWantConnected(want: Boolean) {
+        prefs.edit().putBoolean(KEY_WANT_CONNECTED, want).apply()
+    }
+
     fun updateRuntime(transform: (TunnelRuntimeState) -> TunnelRuntimeState) {
         _runtime.value = transform(_runtime.value)
     }
@@ -466,5 +472,6 @@ class PryWarpRepository(private val context: Context) {
         private const val KEY_WARP_ACCOUNT = "warp_account_json"
         private const val KEY_MASQUE_ACCOUNT = "masque_account_json"
         private const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
+        private const val KEY_WANT_CONNECTED = "want_connected"
     }
 }

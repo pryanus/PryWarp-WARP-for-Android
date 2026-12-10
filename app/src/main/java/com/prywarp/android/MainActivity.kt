@@ -1,12 +1,16 @@
 package com.prywarp.android
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -34,6 +38,8 @@ class MainActivity : ComponentActivity() {
 
     private val repo by lazy { PryWarpApp.instance.repository }
     private var toastText by mutableStateOf("")
+    private var isBatteryUnrestricted by mutableStateOf(true)
+    private var lastPausedAtMs: Long = 0L
     private var toastJob: Job? = null
     private var regJob: Job? = null
 
@@ -85,6 +91,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        isBatteryUnrestricted = checkBatteryUnrestricted()
 
         if (repo.shouldAutoCheckUpdates()) {
             runUpdateCheck(silent = true)
@@ -94,6 +101,9 @@ class MainActivity : ComponentActivity() {
             PryWarpTheme {
                 PryWarpScreen(
                     repo = repo,
+                    isBatteryUnrestricted = isBatteryUnrestricted,
+                    onRequestBatteryUnrestricted = { requestBatteryUnrestricted(openSettingsDirectly = false) },
+                    onOpenAppBatterySettings = { requestBatteryUnrestricted(openSettingsDirectly = true) },
                     onToggleTunnel = { handleToggleTunnel() },
                     onRotateTunnel = { handleRotateTunnel() },
                     onReloadTunnelIfActive = { reloadIfRunning() },
@@ -105,6 +115,40 @@ class MainActivity : ComponentActivity() {
                     onShowToast = { showToast(it) },
                 )
             }
+        }
+    }
+
+    private fun checkBatteryUnrestricted(): Boolean {
+        return runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isIgnoringBatteryOptimizations(packageName) ?: true
+        }.getOrDefault(true)
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun requestBatteryUnrestricted(openSettingsDirectly: Boolean) {
+        if (!openSettingsDirectly && !checkBatteryUnrestricted()) {
+            val directPrompt = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            val started = runCatching {
+                startActivity(directPrompt)
+                true
+            }.getOrDefault(false)
+            if (started) {
+                showToast("Разрешите работу без ограничений — во сне расход минимальный")
+                return
+            }
+        }
+        val appDetails = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", packageName, null)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching {
+            startActivity(appDetails)
+            showToast("В «Батарея / Контроль активности» выберите «Нет ограничений»")
+        }.onFailure {
+            showToast("Откройте настройки батареи для PryWarp вручную")
         }
     }
 
@@ -152,16 +196,39 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        lastPausedAtMs = System.currentTimeMillis()
+    }
+
     override fun onResume() {
         super.onResume()
-        // Reconcile UI state after long idle / Doze so button can NEVER stay stuck on "Подключение..."
+        // 1. Always re-check battery restriction right upon entering/returning to the app
+        isBatteryUnrestricted = checkBatteryUnrestricted()
+
+        // 2. Reconcile tunnel state after long sleep/Doze:
+        // - If core is alive after >20s away, trigger quick socket flush & health check
+        // - If OS killed the process overnight while user wanted WARP ON, auto-restart cleanly if VPN consent is granted
+        // - Otherwise never leave the UI button stuck on "Подключение..."
         val st = repo.runtime.value.status
         val coreAlive = runCatching { prywarpcore.Prywarpcore.isRunning() }.getOrDefault(false)
         val regActive = regJob?.isActive == true
         val svcTransitioning = PryWarpVpnService.isTransitioning()
-        if ((st == TunnelStatus.CONNECTED || st == TunnelStatus.CONNECTING) && !coreAlive && !regActive && !svcTransitioning) {
-            repo.updateRuntime {
-                it.copy(status = TunnelStatus.STOPPED, statusDetail = "", latencyMs = null, errorMessage = "")
+        val pausedMs = if (lastPausedAtMs > 0L) System.currentTimeMillis() - lastPausedAtMs else 0L
+
+        if (coreAlive) {
+            if (pausedMs >= 20_000L && !svcTransitioning) {
+                PryWarpVpnService.sendAction(this, PryWarpVpnService.ACTION_WAKE_CHECK)
+            }
+        } else if (!regActive && !svcTransitioning) {
+            if (repo.isWantConnected() && VpnService.prepare(this) == null) {
+                repo.appendLog("Восстановление WARP после сна...")
+                PryWarpVpnService.sendAction(this, PryWarpVpnService.ACTION_START)
+                showToast("Восстанавливаем WARP после сна...")
+            } else if (st == TunnelStatus.CONNECTED || st == TunnelStatus.CONNECTING) {
+                repo.updateRuntime {
+                    it.copy(status = TunnelStatus.STOPPED, statusDetail = "", latencyMs = null, speedMbps = null, errorMessage = "")
+                }
             }
         }
     }
@@ -169,12 +236,13 @@ class MainActivity : ComponentActivity() {
     private fun handleToggleTunnel() {
         val status = repo.runtime.value.status
         if (status == TunnelStatus.CONNECTED || status == TunnelStatus.CONNECTING) {
+            repo.setWantConnected(false)
             regJob?.cancel()
             regJob = null
             runCatching { prywarpcore.Prywarpcore.cancelProbe() }
             if (status == TunnelStatus.CONNECTING) {
                 repo.updateRuntime {
-                    it.copy(status = TunnelStatus.STOPPED, statusDetail = "", latencyMs = null, errorMessage = "")
+                    it.copy(status = TunnelStatus.STOPPED, statusDetail = "", latencyMs = null, speedMbps = null, errorMessage = "")
                 }
             }
             PryWarpVpnService.sendAction(this, PryWarpVpnService.ACTION_STOP)
