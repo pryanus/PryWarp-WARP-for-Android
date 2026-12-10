@@ -53,16 +53,25 @@ dns:
     - "+.lan"
     - "+.local"
     - "connectivitycheck.gstatic.com"
+    - "+.vk.com"
+    - "+.userapi.com"
   default-nameserver:
+    - 192.168.1.1
     - 77.88.8.8
+    - 77.88.8.1
     - 1.1.1.1
     - 8.8.8.8
   proxy-server-nameserver:
+    - 192.168.1.1
     - 77.88.8.8
+    - 77.88.8.1
     - 1.1.1.1
     - 8.8.8.8
   nameserver:
+    - 192.168.1.1
     - 77.88.8.8
+    - 77.88.8.1
+    - https://common.dot.dns.yandex.net/dns-query
     - 1.1.1.1
     - 8.8.8.8
 
