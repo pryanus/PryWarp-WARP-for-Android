@@ -138,9 +138,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openExternalUrl(url: String) {
-        if (url.isBlank()) return
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("https://", ignoreCase = true)) {
+            showToast("Разрешены только безопасные HTTPS-ссылки")
+            return
+        }
         runCatching {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed))
             startActivity(intent)
         }.onFailure {
             showToast("Не удалось открыть ссылку")

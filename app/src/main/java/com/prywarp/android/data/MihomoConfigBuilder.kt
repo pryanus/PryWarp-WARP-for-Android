@@ -26,7 +26,6 @@ object MihomoConfigBuilder {
     )
 
     const val LOCAL_SOCKS_PORT = 10880
-    const val LOCAL_CTRL_PORT = 10889
 
     fun buildYaml(
         account: WarpAccount,
@@ -43,7 +42,6 @@ object MihomoConfigBuilder {
 
         sb.appendLine("mixed-port: $LOCAL_SOCKS_PORT")
         sb.appendLine("bind-address: 127.0.0.1")
-        sb.appendLine("external-controller: 127.0.0.1:$LOCAL_CTRL_PORT")
         sb.appendLine("allow-lan: false")
         sb.appendLine("mode: rule")
         sb.appendLine("log-level: error")
