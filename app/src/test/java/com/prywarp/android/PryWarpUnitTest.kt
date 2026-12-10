@@ -1,0 +1,130 @@
+package com.prywarp.android
+
+import com.prywarp.android.data.AppRouteMode
+import com.prywarp.android.data.AwgProfile
+import com.prywarp.android.data.DomainDatabase
+import com.prywarp.android.data.MihomoConfigBuilder
+import com.prywarp.android.data.PryWarpSettings
+import com.prywarp.android.data.RuleItem
+import com.prywarp.android.data.WarpAccount
+import com.prywarp.android.data.WarpRegistrar
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class PryWarpUnitTest {
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val clean = hex.replace(" ", "")
+        return ByteArray(clean.length / 2) { i ->
+            clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+    }
+
+    private fun bytesToHex(bytes: ByteArray): String =
+        bytes.joinToString("") { "%02x".format(it) }
+
+    @Test
+    fun testX25519Rfc7748OfficialTestVector() {
+        // Official RFC 7748 Section 6.1 test vector #1
+        val scalar = hexToBytes("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+        val uCoord = hexToBytes("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+        val expected = "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"
+
+        val actual = WarpRegistrar.x25519ScalarMult(scalar, uCoord)
+        assertEquals(expected, bytesToHex(actual))
+
+        // Official RFC 7748 Section 6.1 Alice basepoint keygen test vector
+        val alicePriv = hexToBytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+        val basepoint = ByteArray(32).apply { this[0] = 9 }
+        val expectedPub = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        val alicePub = WarpRegistrar.x25519ScalarMult(alicePriv, basepoint)
+        assertEquals(expectedPub, bytesToHex(alicePub))
+    }
+
+    @Test
+    fun testDomainNormalizationAndRootExtraction() {
+        assertEquals("twitch.tv", DomainDatabase.extractRootDomain("https://www.twitch.tv/directory/following"))
+        assertEquals("youtube.com", DomainDatabase.extractRootDomain("*.music.youtube.com:443/watch"))
+        assertEquals("spotify.com", DomainDatabase.extractRootDomain("open.spotify.com"))
+        assertEquals("site.co.uk", DomainDatabase.extractRootDomain("sub.site.co.uk"))
+        assertNull(DomainDatabase.extractRootDomain("localhost"))
+        assertNull(DomainDatabase.extractRootDomain("192.168.1.1"))
+        assertNull(DomainDatabase.extractRootDomain("10.0.0.1"))
+        assertNull(DomainDatabase.extractRootDomain("not a domain"))
+    }
+
+    @Test
+    fun testOfflineDomainBundlesAssetIntegrity() {
+        val assetFile = File("src/main/assets/domain_bundles.json")
+        assertTrue("domain_bundles.json must exist", assetFile.exists())
+        val json = JSONObject(assetFile.readText(Charsets.UTF_8))
+        val bundles = json.getJSONArray("bundles")
+        assertTrue("Expected >= 250 service bundles, got ${bundles.length()}", bundles.length() >= 250)
+
+        val yt = json.getJSONArray("youtubeDomains")
+        assertEquals(12, yt.length())
+
+        // Verify Twitch 27 CloudFront VODs + Spotify + Telegram exist in asset
+        val rawText = assetFile.readText(Charsets.UTF_8)
+        assertTrue(rawText.contains("spotify.com"))
+        assertTrue(rawText.contains("scdn.co"))
+        assertTrue(rawText.contains("telegram.org"))
+        assertTrue(rawText.contains("d2nvs31859zcd8.cloudfront.net"))
+    }
+
+    @Test
+    fun testCleanDefaultsRecommendedOrderAndExpandedEndpointPool() {
+        // Public v1.0.0 starts with ZERO pre-enabled sites and autoUpdateCheck ON
+        val defaults = PryWarpSettings()
+        assertFalse(defaults.discordEnabled)
+        assertFalse(defaults.youtubeEnabled)
+        assertFalse(defaults.telegramEnabled)
+        assertFalse(defaults.spotifyEnabled)
+        assertTrue(defaults.customRules.isEmpty())
+        assertTrue(defaults.autoUpdateCheck)
+        assertEquals(AwgProfile.AUTO, defaults.awgProfile)
+
+        // Exact requested order of recommended services:
+        // First 4 visible immediately: ChatGPT, Twitch, Spotify, Gemini
+        // Next after scroll: Telegram, YouTube, Discord, ...
+        val recs = DomainDatabase.RECOMMENDED_SERVICES.map { it.domain }
+        assertEquals("chatgpt.com", recs[0])
+        assertEquals("twitch.tv", recs[1])
+        assertEquals("spotify.com", recs[2])
+        assertEquals("gemini.google.com", recs[3])
+        assertEquals("telegram.org", recs[4])
+        assertEquals("youtube.com", recs[5])
+        assertEquals("discord.com", recs[6])
+
+        assertTrue(DomainDatabase.DISCORD_DOMAINS.contains("discord.com"))
+        assertTrue(DomainDatabase.SPOTIFY_DOMAINS.contains("spotify.com"))
+        assertTrue(DomainDatabase.SPOTIFY_DOMAINS.contains("=audio-ak-spotify-com.akamaized.net"))
+        assertTrue(DomainDatabase.TELEGRAM_CIDRS.contains("149.154.160.0/20"))
+        assertTrue(DomainDatabase.TELEGRAM_CIDRS.size >= 10)
+        // Verify Gemini app auto-links its companion Google API domains
+        val geminiDomains = DomainDatabase.APP_COMPANION_DOMAINS["com.google.android.apps.bard"].orEmpty()
+        assertTrue(geminiDomains.contains("gemini.google.com"))
+        assertTrue(geminiDomains.contains("generativelanguage.googleapis.com"))
+        // Verify quick suggestions contain no restricted social networks
+        assertFalse(DomainDatabase.QUICK_SUGGESTIONS.contains("instagram.com"))
+        assertFalse(DomainDatabase.QUICK_SUGGESTIONS.contains("x.com"))
+        // Expanded 18-node WARP pool across 11 subnets & 4 AWG profiles (BIGJUNK first)
+        assertEquals(18, MihomoConfigBuilder.AWG_ENDPOINTS.size)
+        assertEquals(4, AwgProfile.rotationOrder.size)
+        assertEquals(AwgProfile.BIGJUNK, AwgProfile.rotationOrder.first())
+    }
+
+    @Test
+    fun testUpdateCheckerParsingAndSemver() {
+        val parsed = com.prywarp.android.data.UpdateChecker.parseOwnerRepo("https://github.com/pryanus/PryWarp-WARP-for-Android")
+        assertEquals("pryanus" to "PryWarp-WARP-for-Android", parsed)
+        assertEquals(1, com.prywarp.android.data.UpdateChecker.compareSemver("v1.0.1", "1.0.0"))
+        assertEquals(0, com.prywarp.android.data.UpdateChecker.compareSemver("v1.0.0", "1.0.0"))
+        assertEquals(-1, com.prywarp.android.data.UpdateChecker.compareSemver("1.0.0", "1.1.0"))
+    }
+}

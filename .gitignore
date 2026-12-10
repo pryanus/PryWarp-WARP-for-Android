@@ -1,0 +1,26 @@
+# Build artifacts & caches
+.gradle/
+.idea/
+build/
+app/build/
+app/libs/*.aar
+app/libs/*.jar
+release/
+screenshots/
+local.properties
+*.iml
+
+# Signing secrets & environment files (NEVER commit)
+*.jks
+*.keystore
+*.pem
+*.key
+signing.properties
+.env
+.env.*
+credentials.json
+service-account*.json
+
+# Local logs & temp files
+*.log
+*.tmp
