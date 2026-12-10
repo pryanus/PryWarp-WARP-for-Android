@@ -46,6 +46,15 @@ object MihomoConfigBuilder {
 
     const val LOCAL_SOCKS_PORT = 10880
 
+    // Local/regional apps & banking domains kept on real IP (bypass FakeIP) in Selected-sites mode
+    // so VK, banks, and domestic services never stall or drop sockets when WARP is toggled on.
+    val DIRECT_REAL_IP_DOMAINS: List<String> = listOf(
+        "vk.com", "vk.me", "vk.ru", "userapi.com", "vk-cdn.net", "vkuservideo.net", "vkuseraudio.net", "mycdn.me", "ok.ru",
+        "yandex.ru", "yandex.net", "ya.ru", "yastatic.net", "kinopoisk.ru",
+        "sberbank.ru", "tbank.ru", "tinkoff.ru", "alfabank.ru", "vtb.ru", "gosuslugi.ru", "gu-st.ru",
+        "ozon.ru", "wildberries.ru", "wb.ru", "avito.ru", "mail.ru", "rutube.ru",
+    )
+
     fun buildYaml(
         account: WarpAccount,
         settings: PryWarpSettings,
@@ -55,6 +64,7 @@ object MihomoConfigBuilder {
         endpointOffset: Int = 0,
         quarantinedEndpoints: Set<String> = emptySet(),
         masqueAccount: MasqueAccount? = null,
+        systemDnsServers: List<String> = emptyList(),
     ): String {
         val sb = StringBuilder(16_384)
         // Optimal WireGuard outer MTU 1280 (zero UDP fragmentation on Wi-Fi/LTE; 141.7 Mbps verified)
@@ -75,7 +85,40 @@ object MihomoConfigBuilder {
         sb.appendLine("keep-alive-idle: 120")
         sb.appendLine()
 
-        // DNS with FakeIP so every domain resolves instantly and routes accurately by hostname
+        // Precompute user-selected active domains so fake-ip-filter never skips anything explicitly routed via WARP
+        val activeRuleDomains = settings.customRules
+            .filter { it.enabled }
+            .map { it.domain.lowercase() }
+            .toSet()
+
+        // Build resilient DNS list for DIRECT traffic:
+        // 1) Phone's actual Wi-Fi / cellular carrier DNS first (fast & always allowed by ISP)
+        // 2) Public Russian & global UDP DNS (77.88.8.8, 77.88.8.1, 1.1.1.1, 8.8.8.8)
+        // 3) Yandex DoH over HTTPS:443 (works even if carrier/router blocks external UDP:53!)
+        val cleanSystemDns = systemDnsServers
+            .map { it.trim() }
+            .filter { ip ->
+                ip.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")) &&
+                    !ip.startsWith("127.") &&
+                    !ip.startsWith("198.18.") &&
+                    !ip.startsWith("0.")
+            }
+            .distinct()
+            .take(3)
+        val bootstrapDns = (cleanSystemDns + listOf("77.88.8.8", "77.88.8.1", "1.1.1.1", "8.8.8.8")).distinct()
+        val directNameservers = (
+            cleanSystemDns +
+                listOf(
+                    "77.88.8.8",
+                    "77.88.8.1",
+                    "https://common.dot.dns.yandex.net/dns-query",
+                    "1.1.1.1",
+                    "8.8.8.8",
+                )
+            ).distinct()
+
+        // DNS with FakeIP so routed domains resolve instantly by hostname,
+        // while VK/banks/local services get real IPs in Selected mode and never drop on toggle.
         sb.appendLine("dns:")
         sb.appendLine("  enable: true")
         sb.appendLine("  ipv6: false")
@@ -99,18 +142,25 @@ object MihomoConfigBuilder {
         sb.appendLine("    - \"+.ntp.org.cn\"")
         sb.appendLine("    - \"+.stun.*.*\"")
         sb.appendLine("    - \"+.stun.*.*.*\"")
+        if (!settings.routeAllSites) {
+            for (dom in DIRECT_REAL_IP_DOMAINS) {
+                if (dom !in activeRuleDomains) {
+                    sb.appendLine("    - \"+.$dom\"")
+                }
+            }
+        }
         sb.appendLine("  default-nameserver:")
-        sb.appendLine("    - 77.88.8.8")
-        sb.appendLine("    - 1.1.1.1")
-        sb.appendLine("    - 8.8.8.8")
+        for (ns in bootstrapDns) {
+            sb.appendLine("    - $ns")
+        }
         sb.appendLine("  proxy-server-nameserver:")
-        sb.appendLine("    - 77.88.8.8")
-        sb.appendLine("    - 1.1.1.1")
-        sb.appendLine("    - 8.8.8.8")
+        for (ns in bootstrapDns) {
+            sb.appendLine("    - $ns")
+        }
         sb.appendLine("  nameserver:")
-        sb.appendLine("    - 77.88.8.8")
-        sb.appendLine("    - 1.1.1.1")
-        sb.appendLine("    - 8.8.8.8")
+        for (ns in directNameservers) {
+            sb.appendLine("    - $ns")
+        }
         sb.appendLine()
 
         // TLS / HTTP / QUIC SNI sniffer catches apps that bypass system DNS (DoH / hardcoded IP)
@@ -236,10 +286,6 @@ object MihomoConfigBuilder {
         sb.appendLine()
 
         // Detect which major services the user explicitly enabled (via Sites OR via Apps tab!)
-        val activeRuleDomains = settings.customRules
-            .filter { it.enabled }
-            .map { it.domain.lowercase() }
-            .toSet()
         val forcedWarpApps = settings.appModes
             .filterValues { it == AppRouteMode.FORCE_WARP }
             .keys

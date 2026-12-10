@@ -45,6 +45,7 @@ import org.json.JSONObject
 import prywarpcore.PlatformBridge
 import prywarpcore.Prywarpcore
 import java.io.File
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.Locale
@@ -71,6 +72,8 @@ class PryWarpVpnService : VpnService() {
 
     @Volatile
     private var lastNetworkHandle: Long = -1L
+    @Volatile
+    private var lastPhysicalDns: List<String> = emptyList()
     @Volatile
     private var stopRequested: Boolean = false
     @Volatile
@@ -314,6 +317,10 @@ class PryWarpVpnService : VpnService() {
             .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                val freshDns = extractIpv4Dns(network)
+                if (freshDns.isNotEmpty()) {
+                    lastPhysicalDns = freshDns
+                }
                 val handle = network.networkHandle
                 val prev = lastNetworkHandle
                 lastNetworkHandle = handle
@@ -359,6 +366,38 @@ class PryWarpVpnService : VpnService() {
         lastNetworkHandle = -1L
     }
 
+    private fun extractIpv4Dns(network: Network?): List<String> {
+        if (network == null) return emptyList()
+        return runCatching {
+            val lp = connectivityManager.getLinkProperties(network) ?: return emptyList()
+            lp.dnsServers
+                .filterIsInstance<Inet4Address>()
+                .mapNotNull { it.hostAddress }
+                .filter { ip -> !ip.startsWith("127.") && !ip.startsWith("198.18.") && !ip.startsWith("0.") }
+                .distinct()
+        }.getOrDefault(emptyList())
+    }
+
+    private fun discoverSystemDnsServers(): List<String> {
+        val found = LinkedHashSet<String>()
+        runCatching {
+            @Suppress("DEPRECATION")
+            val networks = connectivityManager.allNetworks
+            for (net in networks) {
+                val caps = connectivityManager.getNetworkCapabilities(net) ?: continue
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                ) {
+                    found.addAll(extractIpv4Dns(net))
+                }
+            }
+        }
+        if (found.isEmpty()) {
+            found.addAll(lastPhysicalDns)
+        }
+        return found.take(3)
+    }
+
     private fun startCoreWithProfile(
         account: com.prywarp.android.data.WarpAccount,
         masqueAccount: MasqueAccount?,
@@ -368,6 +407,7 @@ class PryWarpVpnService : VpnService() {
     ) {
         stopTunnelInternal()
         synchronized(uidPackageCache) { uidPackageCache.clear() }
+        val systemDns = discoverSystemDnsServers()
         val pfd = establishTun(MihomoConfigBuilder.LOCAL_TUN_MTU, false, settings.appModes)
             ?: throw IllegalStateException("Android не выдал VPN-интерфейс (проверьте разрешение VPN)")
 
@@ -385,6 +425,7 @@ class PryWarpVpnService : VpnService() {
             endpointOffset = offset,
             quarantinedEndpoints = pruneAndGetQuarantine(),
             masqueAccount = masqueAccount,
+            systemDnsServers = systemDns,
         )
 
         val homeDir = File(filesDir, "mihomo").apply { mkdirs() }.absolutePath
