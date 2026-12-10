@@ -71,6 +71,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.prywarp.android.BuildConfig
 import com.prywarp.android.R
 import com.prywarp.android.data.AppRouteMode
 import com.prywarp.android.data.AwgProfile
@@ -387,7 +388,7 @@ internal fun PryWarpScreenContent(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "PryWarp — Android · v1.0.0",
+                text = "PryWarp — Android · v${BuildConfig.VERSION_NAME}",
                 color = PryColors.TextMuted,
                 fontSize = 12.sp,
                 maxLines = 1,
@@ -462,7 +463,7 @@ private fun PryHeader(isConnected: Boolean) {
             }
         }
         Text(
-            text = "v1.0.0",
+            text = "v${BuildConfig.VERSION_NAME}",
             color = PryColors.TextMuted,
             fontSize = 12.sp,
             fontFamily = FontFamily.Monospace,
@@ -1679,7 +1680,7 @@ private fun SettingsTab(
                             text = if (isBatteryUnrestricted) {
                                 "Система не отключает PryWarp при выключенном экране"
                             } else {
-                                "На Xiaomi/Redmi уберите контроль активности, чтобы не рвало в фоне"
+                                "Отключите ограничение батареи для PryWarp, чтобы Android не останавливал туннель в фоне"
                             },
                             color = PryColors.TextMuted,
                             fontSize = 11.5.sp,

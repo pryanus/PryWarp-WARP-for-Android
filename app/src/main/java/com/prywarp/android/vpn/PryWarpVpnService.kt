@@ -454,7 +454,15 @@ class PryWarpVpnService : VpnService() {
         override fun onLog(level: String?, message: String?) {
             val lvl = level.orEmpty()
             val msg = message.orEmpty()
-            if ((lvl == "error" || lvl == "warning") && msg.isNotBlank()) {
+            if (msg.isBlank()) return
+            // Ignore routine third-party app background traffic failures (e.g. analytics SDKs over DIRECT)
+            if (msg.contains("dial DIRECT", ignoreCase = true) ||
+                msg.contains("dns resolve failed", ignoreCase = true) ||
+                msg.contains("couldn't find ip", ignoreCase = true)
+            ) {
+                return
+            }
+            if (lvl == "error") {
                 repo.appendLog("[$lvl] $msg")
             }
         }
