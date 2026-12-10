@@ -287,7 +287,7 @@ class DomainDatabase(context: Context) {
         data class RecommendedService(val label: String, val domain: String)
 
         // First 4 visible immediately on the main screen: ChatGPT, Twitch, Spotify, Gemini;
-        // followed by 9 more neutral services before optional messengers/media far to the right.
+        // followed by 21 more clean popular services with built-in CDN bundles (no restricted sites).
         val RECOMMENDED_SERVICES = listOf(
             RecommendedService("ChatGPT", "chatgpt.com"),
             RecommendedService("Twitch", "twitch.tv"),
@@ -295,13 +295,25 @@ class DomainDatabase(context: Context) {
             RecommendedService("Gemini", "gemini.google.com"),
             RecommendedService("Claude", "claude.ai"),
             RecommendedService("SoundCloud", "soundcloud.com"),
+            RecommendedService("Pinterest", "pinterest.com"),
+            RecommendedService("Reddit", "reddit.com"),
+            RecommendedService("Netflix", "netflix.com"),
+            RecommendedService("Crunchyroll", "crunchyroll.com"),
+            RecommendedService("Kick", "kick.com"),
+            RecommendedService("Suno", "suno.com"),
             RecommendedService("Notion", "notion.so"),
             RecommendedService("Figma", "figma.com"),
             RecommendedService("DeepL", "deepl.com"),
-            RecommendedService("GitHub", "github.com"),
             RecommendedService("Canva", "canva.com"),
             RecommendedService("Midjourney", "midjourney.com"),
             RecommendedService("Perplexity", "perplexity.ai"),
+            RecommendedService("Steam", "steampowered.com"),
+            RecommendedService("Epic Games", "epicgames.com"),
+            RecommendedService("GitHub", "github.com"),
+            RecommendedService("Behance", "behance.net"),
+            RecommendedService("Miro", "miro.com"),
+            RecommendedService("Dribbble", "dribbble.com"),
+            RecommendedService("Hugging Face", "huggingface.co"),
         )
 
         val QUICK_SUGGESTIONS = RECOMMENDED_SERVICES.map { it.domain }

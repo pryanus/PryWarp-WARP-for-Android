@@ -89,9 +89,9 @@ class PryWarpUnitTest {
         assertTrue(defaults.autoUpdateCheck)
         assertEquals(AwgProfile.AUTO, defaults.awgProfile)
 
-        // Clean recommended list (no YouTube / Telegram / Discord — user can add any domain manually):
+        // Clean recommended list (25 popular clean services — no restricted sites; user can add any domain manually):
         val recs = DomainDatabase.RECOMMENDED_SERVICES.map { it.domain }
-        assertEquals(13, recs.size)
+        assertEquals(25, recs.size)
         assertEquals("chatgpt.com", recs[0])
         assertEquals("twitch.tv", recs[1])
         assertEquals("spotify.com", recs[2])
