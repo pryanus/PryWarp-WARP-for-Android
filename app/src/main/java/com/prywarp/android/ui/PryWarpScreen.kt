@@ -1619,7 +1619,7 @@ private fun SettingsTab(
         }
 
         item(key = "awg_card") {
-            SettingsCard(title = "Туннель WARP — поставил и забыл") {
+            SettingsCard(title = "Туннель Cloudflare WARP (AmneziaWG 1.5)") {
                 Text(
                     text = "MTU 1280, IPv6 внутри WARP, 18 узлов и авто-подбор самого быстрого узла настроены автоматически",
                     color = PryColors.TextMuted,
