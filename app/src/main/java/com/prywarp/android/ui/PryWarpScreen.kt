@@ -887,9 +887,9 @@ private fun SitesTab(
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = "← →",
+                            text = "Листайте вправо →",
                             color = PryColors.TextDim,
-                            fontSize = 12.sp,
+                            fontSize = 11.5.sp,
                         )
                     }
                     Row(
