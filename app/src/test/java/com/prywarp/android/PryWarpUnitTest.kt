@@ -90,16 +90,18 @@ class PryWarpUnitTest {
         assertEquals(AwgProfile.AUTO, defaults.awgProfile)
 
         // Exact requested order of recommended services:
-        // First 4 visible immediately: ChatGPT, Twitch, Spotify, Gemini
-        // Next after scroll: Telegram, YouTube, Discord, ...
+        // First 4 visible immediately: ChatGPT, Twitch, Spotify, Gemini; then 9 more neutral services;
+        // Telegram, YouTube, Discord pushed far to the right (off the initial viewport).
         val recs = DomainDatabase.RECOMMENDED_SERVICES.map { it.domain }
+        assertTrue(recs.size >= 16)
         assertEquals("chatgpt.com", recs[0])
         assertEquals("twitch.tv", recs[1])
         assertEquals("spotify.com", recs[2])
         assertEquals("gemini.google.com", recs[3])
-        assertEquals("telegram.org", recs[4])
-        assertEquals("youtube.com", recs[5])
-        assertEquals("discord.com", recs[6])
+        assertEquals("claude.ai", recs[4])
+        assertTrue(recs.indexOf("telegram.org") >= 13)
+        assertTrue(recs.indexOf("youtube.com") >= 13)
+        assertTrue(recs.indexOf("discord.com") >= 13)
 
         assertTrue(DomainDatabase.DISCORD_DOMAINS.contains("discord.com"))
         assertTrue(DomainDatabase.SPOTIFY_DOMAINS.contains("spotify.com"))

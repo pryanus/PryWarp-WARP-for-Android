@@ -46,7 +46,7 @@ object MihomoConfigBuilder {
         sb.appendLine("external-controller: 127.0.0.1:$LOCAL_CTRL_PORT")
         sb.appendLine("allow-lan: false")
         sb.appendLine("mode: rule")
-        sb.appendLine("log-level: warning")
+        sb.appendLine("log-level: error")
         // Enable IPv6 inside Mihomo (WARP exit uses Cloudflare IPv6 backbone just like PC PryWarp),
         // while local Android TUN remains safe IPv4-only so carrier IPv6 glitches never happen.
         sb.appendLine("ipv6: true")

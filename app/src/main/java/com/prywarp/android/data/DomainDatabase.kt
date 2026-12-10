@@ -264,18 +264,24 @@ class DomainDatabase(context: Context) {
         data class RecommendedService(val label: String, val domain: String)
 
         // First 4 visible immediately on the main screen: ChatGPT, Twitch, Spotify, Gemini;
-        // remaining services appear when scrolling right.
+        // followed by 9 more neutral services before optional messengers/media far to the right.
         val RECOMMENDED_SERVICES = listOf(
             RecommendedService("ChatGPT", "chatgpt.com"),
             RecommendedService("Twitch", "twitch.tv"),
             RecommendedService("Spotify", "spotify.com"),
             RecommendedService("Gemini", "gemini.google.com"),
-            RecommendedService("Telegram", "telegram.org"),
-            RecommendedService("YouTube", "youtube.com"),
-            RecommendedService("Discord", "discord.com"),
             RecommendedService("Claude", "claude.ai"),
             RecommendedService("SoundCloud", "soundcloud.com"),
             RecommendedService("Notion", "notion.so"),
+            RecommendedService("Figma", "figma.com"),
+            RecommendedService("DeepL", "deepl.com"),
+            RecommendedService("GitHub", "github.com"),
+            RecommendedService("Canva", "canva.com"),
+            RecommendedService("Midjourney", "midjourney.com"),
+            RecommendedService("Perplexity", "perplexity.ai"),
+            RecommendedService("Telegram", "telegram.org"),
+            RecommendedService("YouTube", "youtube.com"),
+            RecommendedService("Discord", "discord.com"),
         )
 
         val QUICK_SUGGESTIONS = RECOMMENDED_SERVICES.map { it.domain }

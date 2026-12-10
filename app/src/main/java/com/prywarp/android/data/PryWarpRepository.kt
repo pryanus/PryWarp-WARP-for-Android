@@ -3,6 +3,7 @@ package com.prywarp.android.data
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import com.prywarp.android.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -228,7 +229,7 @@ class PryWarpRepository(private val context: Context) {
         val s = _settings.value
         val root = JSONObject().apply {
             put("app", "PryWarp")
-            put("version", "1.0.0")
+            put("version", BuildConfig.VERSION_NAME)
             put("discordEnabled", s.discordEnabled)
             put("youtubeEnabled", s.youtubeEnabled)
             put("spotifyEnabled", s.spotifyEnabled)
