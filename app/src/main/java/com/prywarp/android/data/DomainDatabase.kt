@@ -94,8 +94,16 @@ class DomainDatabase(context: Context) {
 
     fun getTelegramCidrs(): List<String> = TELEGRAM_CIDRS
 
-    fun getCompanionDomainsForPackage(packageName: String): List<String> =
-        APP_COMPANION_DOMAINS[packageName].orEmpty()
+    fun getCompanionDomainsForPackage(packageName: String): List<String> {
+        val direct = APP_COMPANION_DOMAINS[packageName].orEmpty()
+        if (packageName in TWITCH_PACKAGES) {
+            return (direct + expandRelatedDomains("twitch.tv")).distinct()
+        }
+        if (packageName in YOUTUBE_PACKAGES) {
+            return (youtubeDomains + direct).distinct()
+        }
+        return direct
+    }
 
     companion object {
         val DEFAULT_YOUTUBE_DOMAINS = listOf(
@@ -195,17 +203,28 @@ class DomainDatabase(context: Context) {
             "com.discord",
             "com.aliucord",
             "com.bunny.android",
+            "com.vendetta.android",
         )
 
         val YOUTUBE_PACKAGES = setOf(
             "com.google.android.youtube",
             "com.google.android.apps.youtube.music",
             "app.revanced.android.youtube",
+            "app.rvx.android.youtube",
+            "app.revanced.android.apps.youtube.music",
+            "org.schabi.newpipe",
+            "com.liskovsoft.smarttubetv.beta",
         )
 
         val SPOTIFY_PACKAGES = setOf(
             "com.spotify.music",
             "com.spotify.lite",
+        )
+
+        val TWITCH_PACKAGES = setOf(
+            "tv.twitch.android.app",
+            "com.bttv.android",
+            "com.fgl27.twitch",
         )
 
         val TELEGRAM_PACKAGES = setOf(
@@ -216,6 +235,8 @@ class DomainDatabase(context: Context) {
             "nekox.messenger",
             "com.radolyn.ayugram",
             "org.telegram.plus",
+            "org.vidogram.messenger",
+            "ir.ilmili.telegraph",
         )
 
         val GEMINI_DOMAINS = listOf(
@@ -229,37 +250,39 @@ class DomainDatabase(context: Context) {
             "robin.google.com",
         )
 
-        // Companion domains auto-enabled when the user adds an app to "Через WARP"
-        // (essential for thin-wrapper apps like Gemini whose network calls run via Google App / WebView)
-        val APP_COMPANION_DOMAINS: Map<String, List<String>> = mapOf(
-            "com.google.android.apps.bard" to GEMINI_DOMAINS,
-            "com.openai.chatgpt" to listOf(
-                "chatgpt.com",
-                "openai.com",
-                "oaistatic.com",
-                "oaiusercontent.com",
-                "auth0.openai.com",
-            ),
-            "com.anthropic.claude" to listOf(
-                "claude.ai",
-                "anthropic.com",
-            ),
-            "tv.twitch.android.app" to listOf(
-                "twitch.tv",
-                "ttvnw.net",
-                "jtvnw.net",
-                "twitchcdn.net",
-                "twitchsvc.net",
-                "live-video.net",
-            ),
-            "com.spotify.music" to SPOTIFY_DOMAINS,
-            "com.discord" to DISCORD_DOMAINS,
-            "org.telegram.messenger" to TELEGRAM_DOMAINS,
-            "com.google.android.youtube" to DEFAULT_YOUTUBE_DOMAINS,
-            "com.soundcloud.android" to listOf("soundcloud.com", "sndcdn.com", "soundcloud.cloud"),
-            "notion.id" to listOf("notion.so", "notion.site", "notion-static.com"),
-            "com.figma.mirror" to listOf("figma.com", "figma.site"),
+        private val TWITCH_BASE_DOMAINS = listOf(
+            "twitch.tv",
+            "ttvnw.net",
+            "jtvnw.net",
+            "twitchcdn.net",
+            "twitchsvc.net",
+            "live-video.net",
         )
+
+        private val CHATGPT_DOMAINS = listOf(
+            "chatgpt.com",
+            "openai.com",
+            "oaistatic.com",
+            "oaiusercontent.com",
+            "auth0.openai.com",
+            "sora.com",
+        )
+
+        // Companion domains auto-enabled when the user adds an app to "Через WARP"
+        // (essential for thin-wrapper/WebView apps, Android 8-9, and all popular alternative clients)
+        val APP_COMPANION_DOMAINS: Map<String, List<String>> = buildMap {
+            put("com.google.android.apps.bard", GEMINI_DOMAINS)
+            put("com.openai.chatgpt", CHATGPT_DOMAINS)
+            put("com.anthropic.claude", listOf("claude.ai", "anthropic.com"))
+            put("com.soundcloud.android", listOf("soundcloud.com", "sndcdn.com", "soundcloud.cloud"))
+            put("notion.id", listOf("notion.so", "notion.site", "notion-static.com"))
+            put("com.figma.mirror", listOf("figma.com", "figma.site"))
+            for (pkg in TWITCH_PACKAGES) put(pkg, TWITCH_BASE_DOMAINS)
+            for (pkg in SPOTIFY_PACKAGES) put(pkg, SPOTIFY_DOMAINS)
+            for (pkg in DISCORD_PACKAGES) put(pkg, DISCORD_DOMAINS)
+            for (pkg in TELEGRAM_PACKAGES) put(pkg, TELEGRAM_DOMAINS)
+            for (pkg in YOUTUBE_PACKAGES) put(pkg, DEFAULT_YOUTUBE_DOMAINS)
+        }
 
         data class RecommendedService(val label: String, val domain: String)
 
