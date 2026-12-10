@@ -235,11 +235,16 @@ object MihomoConfigBuilder {
         }
         sb.appendLine()
 
-        // Detect which major services the user explicitly enabled (either via customRules or legacy flags)
+        // Detect which major services the user explicitly enabled (via Sites OR via Apps tab!)
         val activeRuleDomains = settings.customRules
             .filter { it.enabled }
             .map { it.domain.lowercase() }
             .toSet()
+        val forcedWarpApps = settings.appModes
+            .filterValues { it == AppRouteMode.FORCE_WARP }
+            .keys
+        val hasYoutubeApp = forcedWarpApps.any { it in DomainDatabase.YOUTUBE_PACKAGES }
+        val hasTelegramApp = forcedWarpApps.any { it in DomainDatabase.TELEGRAM_PACKAGES }
         val hasYoutube = settings.youtubeEnabled || "youtube.com" in activeRuleDomains || "youtu.be" in activeRuleDomains
         val hasSpotify = settings.spotifyEnabled || "spotify.com" in activeRuleDomains
         val hasTelegram = settings.telegramEnabled || "telegram.org" in activeRuleDomains || "t.me" in activeRuleDomains
@@ -268,16 +273,17 @@ object MihomoConfigBuilder {
         sb.appendLine("  - IP-CIDR,8.35.211.0/24,DIRECT,no-resolve")
         sb.appendLine("  - IP-CIDR,8.39.125.0/24,DIRECT,no-resolve")
 
-        // Force video streams off QUIC (UDP:443) onto fast HTTP/2 TCP when video streaming is routed,
+        // Force video streams off QUIC (UDP:443) onto fast HTTP/2 TCP + BBR whether enabled via Sites OR Apps tab,
         // preventing UDP-in-UDP double-encapsulation stalls while keeping voice UDP intact.
-        if (settings.routeAllSites || hasYoutube) {
+        if (settings.routeAllSites || hasYoutube || hasYoutubeApp) {
             sb.appendLine("  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,googlevideo.com)),REJECT")
             sb.appendLine("  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,youtube.com)),REJECT")
             sb.appendLine("  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,ytimg.com)),REJECT")
             sb.appendLine("  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,ggpht.com)),REJECT")
             sb.appendLine("  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,youtu.be)),REJECT")
-            sb.appendLine("  - AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,com.google.android.youtube)),REJECT")
-            sb.appendLine("  - AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,app.revanced.android.youtube)),REJECT")
+            for (ytPkg in DomainDatabase.YOUTUBE_PACKAGES) {
+                sb.appendLine("  - AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,$ytPkg)),REJECT")
+            }
         }
 
         if (settings.routeAllSites) {
@@ -303,7 +309,7 @@ object MihomoConfigBuilder {
         if (hasYoutube) addAutoPackages(DomainDatabase.YOUTUBE_PACKAGES)
         if (hasChatGpt) addAutoPackages(listOf("com.openai.chatgpt"))
         if (hasGemini) addAutoPackages(listOf("com.google.android.apps.bard"))
-        if (hasTwitch) addAutoPackages(listOf("tv.twitch.android.app"))
+        if (hasTwitch) addAutoPackages(DomainDatabase.TWITCH_PACKAGES)
         if (hasClaude) addAutoPackages(listOf("com.anthropic.claude"))
         for (pkg in forceWarpPackages) {
             sb.appendLine("  - PROCESS-NAME,$pkg,WARP")
@@ -329,7 +335,7 @@ object MihomoConfigBuilder {
         if (hasSpotify) {
             for (d in domainDb.getSpotifyDomains()) addDomainEntry(d)
         }
-        if (hasTelegram) {
+        if (hasTelegram || hasTelegramApp) {
             for (d in domainDb.getTelegramDomains()) addDomainEntry(d)
             for (cidr in domainDb.getTelegramCidrs()) {
                 val rule = if (cidr.contains(":")) {

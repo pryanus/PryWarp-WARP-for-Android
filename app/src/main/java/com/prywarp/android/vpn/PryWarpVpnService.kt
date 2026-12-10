@@ -367,6 +367,7 @@ class PryWarpVpnService : VpnService() {
         offset: Int,
     ) {
         stopTunnelInternal()
+        synchronized(uidPackageCache) { uidPackageCache.clear() }
         val pfd = establishTun(MihomoConfigBuilder.LOCAL_TUN_MTU, false, settings.appModes)
             ?: throw IllegalStateException("Android не выдал VPN-интерфейс (проверьте разрешение VPN)")
 
@@ -839,7 +840,9 @@ class PryWarpVpnService : VpnService() {
                     uidPackageCache[uid]?.let { return it }
                 }
                 val pkgs = packageManager.getPackagesForUid(uid)
-                val pkg = pkgs?.firstOrNull().orEmpty()
+                val appModes = repo.settings.value.appModes
+                val pkg = pkgs?.firstOrNull { appModes[it] == AppRouteMode.FORCE_WARP }
+                    ?: pkgs?.firstOrNull().orEmpty()
                 if (pkg.isNotEmpty()) {
                     synchronized(uidPackageCache) {
                         if (uidPackageCache.size > 128) {

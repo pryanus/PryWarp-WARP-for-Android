@@ -106,10 +106,14 @@ class PryWarpUnitTest {
         assertTrue(DomainDatabase.SPOTIFY_DOMAINS.contains("=audio-ak-spotify-com.akamaized.net"))
         assertTrue(DomainDatabase.TELEGRAM_CIDRS.contains("149.154.160.0/20"))
         assertTrue(DomainDatabase.TELEGRAM_CIDRS.size >= 10)
-        // Verify Gemini app auto-links its companion Google API domains
+        // Verify Gemini & alternative clients (Telegram web/AyuGram, YouTube ReVanced/Music, Spotify Lite) map companion domains
         val geminiDomains = DomainDatabase.APP_COMPANION_DOMAINS["com.google.android.apps.bard"].orEmpty()
         assertTrue(geminiDomains.contains("gemini.google.com"))
         assertTrue(geminiDomains.contains("generativelanguage.googleapis.com"))
+        assertTrue(DomainDatabase.APP_COMPANION_DOMAINS["org.telegram.messenger.web"].orEmpty().contains("telegram.org"))
+        assertTrue(DomainDatabase.APP_COMPANION_DOMAINS["com.radolyn.ayugram"].orEmpty().contains("t.me"))
+        assertTrue(DomainDatabase.APP_COMPANION_DOMAINS["app.revanced.android.youtube"].orEmpty().contains("googlevideo.com"))
+        assertTrue(DomainDatabase.APP_COMPANION_DOMAINS["com.spotify.lite"].orEmpty().contains("scdn.co"))
         // Verify quick suggestions contain no restricted social networks
         assertFalse(DomainDatabase.QUICK_SUGGESTIONS.contains("instagram.com"))
         assertFalse(DomainDatabase.QUICK_SUGGESTIONS.contains("x.com"))
