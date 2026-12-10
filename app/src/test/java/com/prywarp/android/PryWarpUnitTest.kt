@@ -115,10 +115,11 @@ class PryWarpUnitTest {
         // Verify quick suggestions contain no restricted social networks
         assertFalse(DomainDatabase.QUICK_SUGGESTIONS.contains("instagram.com"))
         assertFalse(DomainDatabase.QUICK_SUGGESTIONS.contains("x.com"))
-        // Expanded 18-node WARP pool across 11 subnets & 4 AWG profiles (BIGJUNK first)
-        assertEquals(18, MihomoConfigBuilder.AWG_ENDPOINTS.size)
+        // Curated 20-node WARP pool (12 European-first + 8 reserve cushion) & 4 AWG profiles (TURBO first) + MASQUE Plan B
+        assertEquals(20, MihomoConfigBuilder.AWG_ENDPOINTS.size)
         assertEquals(4, AwgProfile.rotationOrder.size)
-        assertEquals(AwgProfile.BIGJUNK, AwgProfile.rotationOrder.first())
+        assertEquals(AwgProfile.TURBO, AwgProfile.rotationOrder.first())
+        assertTrue(AwgProfile.MASQUE_H2.isMasque)
     }
 
     @Test

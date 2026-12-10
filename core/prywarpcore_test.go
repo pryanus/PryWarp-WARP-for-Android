@@ -178,10 +178,12 @@ func TestMihomoConfigAllProfilesAndModes(t *testing.T) {
 		i1   string
 		i2   string
 	}{
+		{"turbo", "<r 96>", "<r 48>"},
+		{"bigjunk", "<r 128>", ""},
+		{"quic", "<b 0xc000000001><r 64>", ""},
 		{"hybrid", "<b 0x000100002112a442><r 12>", "<r 128>"},
 		{"stun", "<b 0x000100002112a442><r 12>", ""},
 		{"dns", "<b 0xabcd0100000100000000000003777777056170706c6503636f6d0000010001>", "<r 96>"},
-		{"bigjunk", "<r 128>", ""},
 	}
 	for _, p := range profiles {
 		for _, routeAll := range []bool{false, true} {
@@ -216,4 +218,76 @@ func TestWarpRegistrationFragmentedLive(t *testing.T) {
 		t.Fatalf("registration failed: %v", res["error"])
 	}
 	t.Logf("LIVE WARP REG OK: viaIp=%v fragmented=%v ip4=%v", res["viaIp"], res["fragmented"], res["ip4"])
+}
+
+func TestMasqueRegistrationAndYamlLive(t *testing.T) {
+	raw := RegisterMasqueAccountJson()
+	var res map[string]any
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		t.Fatalf("invalid masque json: %v", err)
+	}
+	if ok, _ := res["ok"].(bool); !ok {
+		t.Fatalf("masque registration failed: %v", res["error"])
+	}
+	priv, _ := res["privateKey"].(string)
+	pub, _ := res["peerPublicKey"].(string)
+	ip4, _ := res["ip4"].(string)
+	if priv == "" || pub == "" || ip4 == "" {
+		t.Fatalf("missing masque fields: priv=%d pub=%d ip4=%q", len(priv), len(pub), ip4)
+	}
+	if strings.Contains(pub, "BEGIN") {
+		t.Fatalf("peerPublicKey must be raw base64 SPKI, not PEM")
+	}
+
+	yaml := fmt.Sprintf(`mixed-port: 10880
+bind-address: 127.0.0.1
+allow-lan: false
+mode: rule
+log-level: error
+ipv6: false
+
+proxies:
+  - name: "MASQUE-162.159.198.2:443"
+    type: masque
+    server: 162.159.198.2
+    port: 443
+    private-key: "%s"
+    public-key: "%s"
+    ip: "%s"
+    network: h2
+    sni: "www.apple.com"
+    mtu: 1280
+    udp: true
+    remote-dns-resolve: true
+    dns: [1.1.1.1, 1.0.0.1]
+
+proxy-groups:
+  - name: WARP
+    type: url-test
+    url: "https://www.youtube.com/generate_204"
+    expected-status: 204
+    interval: 90
+    timeout: 4500
+    tolerance: 70
+    lazy: false
+    proxies:
+      - "MASQUE-162.159.198.2:443"
+
+rules:
+  - MATCH,WARP
+`, priv, pub, ip4)
+
+	cfg, err := executor.ParseWithBytes([]byte(yaml))
+	if err != nil {
+		t.Fatalf("masque yaml parse failed: %v", err)
+	}
+	if _, ok := cfg.Proxies["WARP"]; !ok {
+		t.Fatalf("missing WARP group in masque config")
+	}
+	t.Logf("LIVE MASQUE REG + YAML PARSE OK: viaIp=%v ip4=%v pubLen=%d", res["viaIp"], ip4, len(pub))
+}
+
+func TestCancelProbeSafety(t *testing.T) {
+	CancelProbe()
+	CancelProbe()
 }

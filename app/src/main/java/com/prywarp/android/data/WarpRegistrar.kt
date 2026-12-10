@@ -373,4 +373,25 @@ object WarpRegistrar {
         }
         return Result.failure(IllegalStateException(msg))
     }
+
+    fun registerMasqueAccount(): Result<MasqueAccount> {
+        return try {
+            val raw = Prywarpcore.registerMasqueAccountJson()
+            val g = JSONObject(raw)
+            if (!g.optBoolean("ok", false)) {
+                return Result.failure(IllegalStateException(g.optString("error", "MASQUE enroll error")))
+            }
+            Result.success(
+                MasqueAccount(
+                    privateKey = g.getString("privateKey"),
+                    peerPublicKey = g.getString("peerPublicKey"),
+                    ip4 = g.getString("ip4"),
+                    ip6 = g.optString("ip6", ""),
+                    createdAt = g.optString("createdAt", ""),
+                )
+            )
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
 }

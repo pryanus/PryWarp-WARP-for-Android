@@ -492,7 +492,12 @@ private fun TunnelStatusCard(
     val metaText = when (runtime.status) {
         TunnelStatus.CONNECTED -> buildList {
             if (runtime.warpColo.isNotBlank()) add(runtime.warpColo)
-            add("AmneziaWG ${runtime.activeProfile.ifBlank { "hybrid" }}")
+            val profLabel = if (runtime.activeProfile == "masque_h2") {
+                "MASQUE HTTP/2"
+            } else {
+                "AWG ${runtime.activeProfile.ifBlank { "turbo" }}"
+            }
+            add(profLabel)
             runtime.latencyMs?.let { add("$it мс") }
             if (runtime.activeEndpoint.isNotBlank()) add(runtime.activeEndpoint)
         }.joinToString(" · ")
@@ -609,7 +614,7 @@ private fun TunnelStatusCard(
                     modifier = Modifier.weight(1f).height(38.dp),
                 ) {
                     Text(
-                        text = "Выключить",
+                        text = if (runtime.status == TunnelStatus.CONNECTING) "Отменить" else "Выключить",
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -1622,7 +1627,7 @@ private fun SettingsTab(
         item(key = "awg_card") {
             SettingsCard(title = "Туннель Cloudflare WARP (AmneziaWG 1.5)") {
                 Text(
-                    text = "MTU 1280, IPv6 внутри WARP, 18 узлов и авто-подбор самого быстрого узла настроены автоматически",
+                    text = "MTU 1280, IPv6 внутри WARP, 20 узлов с авто-подбором самого быстрого и резервный План Б (HTTP/2)",
                     color = PryColors.TextMuted,
                     fontSize = 12.sp,
                     lineHeight = 16.sp,

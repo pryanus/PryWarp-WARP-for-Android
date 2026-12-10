@@ -35,6 +35,7 @@ class MainActivity : ComponentActivity() {
     private val repo by lazy { PryWarpApp.instance.repository }
     private var toastText by mutableStateOf("")
     private var toastJob: Job? = null
+    private var regJob: Job? = null
 
     private val vpnConsentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -151,11 +152,33 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Reconcile UI state after long idle / Doze so button can NEVER stay stuck on "Подключение..."
+        val st = repo.runtime.value.status
+        val coreAlive = runCatching { prywarpcore.Prywarpcore.isRunning() }.getOrDefault(false)
+        val regActive = regJob?.isActive == true
+        val svcTransitioning = PryWarpVpnService.isTransitioning()
+        if ((st == TunnelStatus.CONNECTED || st == TunnelStatus.CONNECTING) && !coreAlive && !regActive && !svcTransitioning) {
+            repo.updateRuntime {
+                it.copy(status = TunnelStatus.STOPPED, statusDetail = "", latencyMs = null, errorMessage = "")
+            }
+        }
+    }
+
     private fun handleToggleTunnel() {
         val status = repo.runtime.value.status
         if (status == TunnelStatus.CONNECTED || status == TunnelStatus.CONNECTING) {
+            regJob?.cancel()
+            regJob = null
+            runCatching { prywarpcore.Prywarpcore.cancelProbe() }
+            if (status == TunnelStatus.CONNECTING) {
+                repo.updateRuntime {
+                    it.copy(status = TunnelStatus.STOPPED, statusDetail = "", latencyMs = null, errorMessage = "")
+                }
+            }
             PryWarpVpnService.sendAction(this, PryWarpVpnService.ACTION_STOP)
-            showToast("Остановка WARP...")
+            showToast(if (status == TunnelStatus.CONNECTING) "Подключение отменено" else "Остановка WARP...")
         } else {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -168,11 +191,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestVpnAndStart() {
-        // Register WARP key BEFORE establishing our VpnService so that:
-        // 1) Pure-Go TLS-fragmented IPv4 registration runs immediately, AND
-        // 2) If another VPN (e.g. PortalWG) is temporarily active, key registration can reuse it cleanly!
         if (repo.loadWarpAccount() == null) {
-            lifecycleScope.launch {
+            regJob?.cancel()
+            regJob = lifecycleScope.launch {
                 repo.updateRuntime {
                     it.copy(
                         status = TunnelStatus.CONNECTING,
@@ -180,7 +201,7 @@ class MainActivity : ComponentActivity() {
                         errorMessage = "",
                     )
                 }
-                repo.appendLog("Регистрация ключа WARP (IPv4 + TLS-фрагментация)...")
+                repo.appendLog("Регистрация ключа WARP (официальный API Cloudflare)...")
                 val reg = withContext(Dispatchers.IO) { WarpRegistrar.registerAccount() }
                 reg.onSuccess { acc ->
                     repo.saveWarpAccount(acc)

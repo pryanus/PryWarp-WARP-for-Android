@@ -8,6 +8,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -22,9 +23,11 @@ import com.prywarp.android.PryWarpApp
 import com.prywarp.android.R
 import com.prywarp.android.data.AppRouteMode
 import com.prywarp.android.data.AwgProfile
+import com.prywarp.android.data.MasqueAccount
 import com.prywarp.android.data.MihomoConfigBuilder
 import com.prywarp.android.data.TunnelStatus
 import com.prywarp.android.data.WarpRegistrar
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,6 +44,8 @@ import prywarpcore.Prywarpcore
 import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class PryWarpVpnService : VpnService() {
@@ -55,14 +60,25 @@ class PryWarpVpnService : VpnService() {
     private val profileIndex = AtomicInteger(0)
     private val endpointOffset = AtomicInteger(0)
     private val uidPackageCache = LinkedHashMap<Int, String>(64, 0.75f, true)
+    private val quarantinedEndpoints = ConcurrentHashMap<String, Long>()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile
     private var lastNetworkHandle: Long = -1L
+    @Volatile
+    private var stopRequested: Boolean = false
+    @Volatile
+    private var masqueFallbackSinceMs: Long = 0L
     private var netRecoveryJob: Job? = null
 
     private val repo by lazy { PryWarpApp.instance.repository }
     private val connectivityManager by lazy {
         getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    }
+    private val largeIconOn by lazy {
+        runCatching { BitmapFactory.decodeResource(resources, R.drawable.ic_prywarp_on) }.getOrNull()
+    }
+    private val largeIconOff by lazy {
+        runCatching { BitmapFactory.decodeResource(resources, R.drawable.ic_prywarp_off) }.getOrNull()
     }
 
     override fun onCreate() {
@@ -80,25 +96,26 @@ class PryWarpVpnService : VpnService() {
                 if (repo.runtime.value.status == TunnelStatus.CONNECTED ||
                     repo.runtime.value.status == TunnelStatus.CONNECTING
                 ) {
-                    launchStartTunnel(rotateProfile = false, debounceMs = 300L)
+                    launchStartTunnel(rotateProfile = false, debounceMs = 300L, silentBackground = false)
                 }
                 return START_STICKY
             }
             ACTION_ROTATE -> {
+                quarantineCurrentEndpoint("ручной сброс узла")
                 profileIndex.incrementAndGet()
                 endpointOffset.addAndGet(2)
-                launchStartTunnel(rotateProfile = true)
+                launchStartTunnel(rotateProfile = true, silentBackground = false)
                 return START_STICKY
             }
             ACTION_TOGGLE_MODE -> {
                 repo.updateSettings { it.copy(routeAllSites = !it.routeAllSites) }
                 if (repo.runtime.value.status == TunnelStatus.CONNECTED) {
-                    launchStartTunnel(rotateProfile = false)
+                    launchStartTunnel(rotateProfile = false, silentBackground = false)
                 }
                 return START_STICKY
             }
             else -> {
-                launchStartTunnel(rotateProfile = false)
+                launchStartTunnel(rotateProfile = false, silentBackground = false)
                 return START_STICKY
             }
         }
@@ -111,10 +128,40 @@ class PryWarpVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        transitioning.set(false)
+        stopRequested = true
+        runCatching { Prywarpcore.cancelProbe() }
         unregisterNetworkWatcher()
         stopTunnelInternal()
         scope.cancel()
         super.onDestroy()
+    }
+
+    private fun pruneAndGetQuarantine(): Set<String> {
+        val now = System.currentTimeMillis()
+        quarantinedEndpoints.entries.removeIf { it.value <= now }
+        // Always leave at least 4 active endpoints in pool
+        if (MihomoConfigBuilder.AWG_ENDPOINTS.size - quarantinedEndpoints.size < 4 && quarantinedEndpoints.isNotEmpty()) {
+            val newest = quarantinedEndpoints.maxByOrNull { it.value }
+            quarantinedEndpoints.clear()
+            if (newest != null) quarantinedEndpoints[newest.key] = newest.value
+        }
+        return quarantinedEndpoints.keys.toSet()
+    }
+
+    private fun quarantineEndpoint(endpoint: String, reason: String) {
+        val clean = endpoint.removePrefix("WARP-").removePrefix("WARP-H2-").trim()
+        if (clean.isBlank() || !clean.contains(":")) return
+        quarantinedEndpoints[clean] = System.currentTimeMillis() + QUARANTINE_MS
+        pruneAndGetQuarantine()
+        repo.appendLog("Узел $clean в карантине на 10 мин ($reason)")
+    }
+
+    private fun quarantineCurrentEndpoint(reason: String) {
+        val cur = repo.runtime.value.activeEndpoint
+        if (cur.isNotBlank()) {
+            quarantineEndpoint(cur, reason)
+        }
     }
 
     private fun registerNetworkWatcher() {
@@ -129,20 +176,19 @@ class PryWarpVpnService : VpnService() {
                 val prev = lastNetworkHandle
                 lastNetworkHandle = handle
                 if (prev == -1L || prev == handle) return
-                if (!Prywarpcore.isRunning()) return
+                if (!Prywarpcore.isRunning() || stopRequested) return
 
-                // Underlying network switched (Wi-Fi <-> 4G/LTE or signal recovered): flush stale UDP sockets
                 repo.appendLog("Смена сети (Wi-Fi / мобильная) — обновляем маршрут WARP...")
                 runCatching { Prywarpcore.onNetworkChanged() }
                 netRecoveryJob?.cancel()
                 netRecoveryJob = scope.launch {
                     delay(1_500)
-                    if (!Prywarpcore.isRunning()) return@launch
-                    val trace = probeWarpTrace()
-                    if (trace == null) {
+                    if (!Prywarpcore.isRunning() || stopRequested) return@launch
+                    val trace = probeWarpTrace(5_000L)
+                    if (trace == null || trace.grade == 0) {
                         repo.appendLog("После смены сети узел не ответил — переподключаем WARP...")
                         endpointOffset.addAndGet(1)
-                        launchStartTunnel(rotateProfile = false)
+                        launchStartTunnel(rotateProfile = false, silentBackground = true)
                     } else {
                         repo.updateRuntime {
                             it.copy(
@@ -171,161 +217,293 @@ class PryWarpVpnService : VpnService() {
         lastNetworkHandle = -1L
     }
 
-    private fun launchStartTunnel(rotateProfile: Boolean, debounceMs: Long = 0L) {
+    private fun startCoreWithProfile(
+        account: com.prywarp.android.data.WarpAccount,
+        masqueAccount: MasqueAccount?,
+        settings: com.prywarp.android.data.PryWarpSettings,
+        profile: AwgProfile,
+        offset: Int,
+    ) {
+        stopTunnelInternal()
+        val pfd = establishTun(1280, false, settings.appModes)
+            ?: throw IllegalStateException("Android не выдал VPN-интерфейс (проверьте разрешение VPN)")
+
+        // Transfer sole FD ownership to mihomo sing-tun so Android fdsan never double-closes
+        val rawFd = pfd.detachFd()
+        currentPfd = null
+        tunOwnedByCore = true
+
+        val yaml = MihomoConfigBuilder.buildYaml(
+            account = account,
+            settings = settings,
+            domainDb = repo.domainDb,
+            tunFd = rawFd,
+            activeProfile = profile,
+            endpointOffset = offset,
+            quarantinedEndpoints = pruneAndGetQuarantine(),
+            masqueAccount = masqueAccount,
+        )
+
+        val homeDir = File(filesDir, "mihomo").apply { mkdirs() }.absolutePath
+        Prywarpcore.start(homeDir, yaml, createPlatformBridge())
+    }
+
+    private fun launchStartTunnel(
+        rotateProfile: Boolean,
+        debounceMs: Long = 0L,
+        silentBackground: Boolean = false,
+    ) {
+        stopRequested = false
+        runCatching { Prywarpcore.cancelProbe() }
         startJob?.cancel()
         monitorJob?.cancel()
+        transitioning.set(true)
 
-        startForegroundCompat(buildNotification("Подключение WARP...", false))
+        if (!silentBackground) {
+            startForegroundCompat(buildNotification("Подбираем быстрый узел WARP...", false))
+        }
 
         startJob = scope.launch {
-            if (debounceMs > 0L) delay(debounceMs)
-            tunnelMutex.withLock {
-                try {
-                repo.updateRuntime {
-                    it.copy(
-                        status = TunnelStatus.CONNECTING,
-                        statusDetail = "Шаг 2/3: Поднимаем локальный TUN и AmneziaWG...",
-                        errorMessage = "",
-                    )
-                }
-                updateQuickTile()
+            try {
+                if (debounceMs > 0L) delay(debounceMs)
+                if (stopRequested || !isActive) return@launch
 
-                // 1. Ensure we have an anonymous Cloudflare WARP WireGuard account
-                var account = repo.loadWarpAccount()
-                if (account == null) {
-                    repo.appendLog("Регистрация бесплатного ключа Cloudflare WARP...")
-                    val regResult = WarpRegistrar.registerAccount()
-                    account = regResult.getOrElse { err ->
-                        val msg = "Не удалось получить ключ WARP: ${err.message ?: "нет сети"}"
-                        repo.appendLog(msg)
+                tunnelMutex.withLock {
+                    if (stopRequested || !isActive) return@withLock
+                    try {
+                        if (!silentBackground) {
+                            repo.updateRuntime {
+                                it.copy(
+                                    status = TunnelStatus.CONNECTING,
+                                    statusDetail = "Шаг 2/3: Поднимаем локальный TUN и выбираем быстрый узел...",
+                                    errorMessage = "",
+                                )
+                            }
+                            updateQuickTile()
+                        }
+
+                        // 1. Ensure WireGuard WARP account exists
+                        var account = repo.loadWarpAccount()
+                        if (account == null) {
+                            repo.appendLog("Регистрация бесплатного ключа Cloudflare WARP...")
+                            val regResult = WarpRegistrar.registerAccount()
+                            account = regResult.getOrElse { err ->
+                                val msg = "Не удалось получить ключ WARP: ${err.message ?: "нет сети"}"
+                                repo.appendLog(msg)
+                                repo.updateRuntime {
+                                    it.copy(status = TunnelStatus.ERROR, statusDetail = "", errorMessage = msg)
+                                }
+                                updateQuickTile()
+                                stopForeground(STOP_FOREGROUND_REMOVE)
+                                stopSelf()
+                                return@withLock
+                            }
+                            repo.saveWarpAccount(account)
+                            repo.appendLog("Ключ WARP зарегистрирован (${account.ip4})")
+                        }
+
+                        if (stopRequested || !isActive) return@withLock
+
+                        // 2. Build candidate profile order:
+                        // In AUTO: TURBO -> BIGJUNK -> QUIC -> HYBRID -> MASQUE_H2 (Plan B TCP:443!)
+                        val settings = repo.settings.value
+                        val candidateProfiles = if (settings.awgProfile == AwgProfile.AUTO) {
+                            val order = AwgProfile.rotationOrder
+                            val startIdx = Math.floorMod(profileIndex.get(), order.size)
+                            List(order.size) { i -> order[(startIdx + i) % order.size] } + AwgProfile.MASQUE_H2
+                        } else {
+                            listOf(settings.awgProfile)
+                        }
+
+                        var bestGradeATrace: TraceResult? = null
+                        var bestGradeAProfile: AwgProfile? = null
+                        var bestFallbackTrace: TraceResult? = null
+                        var bestFallbackProfile: AwgProfile? = null
+                        var cachedMasque: MasqueAccount? = repo.loadMasqueAccount()
+
+                        for ((attempt, profile) in candidateProfiles.withIndex()) {
+                            if (stopRequested || !isActive) return@withLock
+
+                            if (profile.isMasque) {
+                                // Only enroll MASQUE Plan B on-demand when all UDP profiles failed to reach Grade A
+                                if (cachedMasque == null) {
+                                    if (!silentBackground) {
+                                        repo.updateRuntime {
+                                            it.copy(statusDetail = "План Б: Регистрируем ключ HTTP/2 (TCP:443)...")
+                                        }
+                                    }
+                                    val mqRes = WarpRegistrar.registerMasqueAccount()
+                                    cachedMasque = mqRes.getOrNull()
+                                    if (cachedMasque != null) {
+                                        repo.saveMasqueAccount(cachedMasque)
+                                    } else {
+                                        repo.appendLog("План Б HTTP/2 недоступен: ${mqRes.exceptionOrNull()?.message ?: "ошибка"}")
+                                        continue
+                                    }
+                                }
+                            }
+
+                            val shortLabel = profile.title.substringBefore(" (")
+                            if (!silentBackground) {
+                                repo.updateRuntime {
+                                    it.copy(statusDetail = "Подбор: $shortLabel (${attempt + 1}/${candidateProfiles.size})...")
+                                }
+                            }
+                            if (attempt > 0) {
+                                repo.appendLog("Проверяем профиль: ${profile.key}...")
+                            } else if (rotateProfile) {
+                                repo.appendLog("Переключение на профиль ${profile.key}...")
+                            }
+
+                            startCoreWithProfile(
+                                account = account,
+                                masqueAccount = cachedMasque,
+                                settings = settings,
+                                profile = profile,
+                                offset = endpointOffset.get() + attempt,
+                            )
+
+                            // Give mihomo url-test (~1.1s) to evaluate youtube.com/generate_204 across 20 nodes
+                            // and automatically discard local DME nodes before our 4-way media probe!
+                            delay(1_150)
+                            if (stopRequested || !isActive) return@withLock
+
+                            if (!silentBackground) {
+                                repo.updateRuntime {
+                                    it.copy(statusDetail = "Проверка медиа (YouTube + превью + TG): $shortLabel...")
+                                }
+                            }
+
+                            val trace = probeWarpTrace(5_500L)
+                            if (stopRequested || !isActive) return@withLock
+
+                            if (trace != null && trace.grade >= 2) {
+                                // Grade A: YouTube + thumbnails + Telegram ALL green + European exit!
+                                bestGradeATrace = trace
+                                bestGradeAProfile = profile
+                                break
+                            } else if (trace != null && trace.grade == 1) {
+                                // Grade B (partial/congested): keep as fallback cushion ONLY if no Grade A exists
+                                val reason = buildString {
+                                    if (trace.colo.isNotBlank()) append("colo=${trace.colo} ")
+                                    append("yt=${trace.ytOk} img=${trace.ytMediaOk} tg=${trace.tgOk}")
+                                }
+                                repo.appendLog("Профиль ${profile.key} частичный ($reason) — ищем лучше...")
+                                if (bestFallbackTrace == null || trace.latencyMs < bestFallbackTrace.latencyMs) {
+                                    bestFallbackTrace = trace
+                                    bestFallbackProfile = profile
+                                }
+                                // If user manually picked a single fixed profile, accept it without looping
+                                if (candidateProfiles.size == 1) break
+                            } else {
+                                val stJson = runCatching { JSONObject(Prywarpcore.getWarpStatusJson()) }.getOrNull()
+                                val badNode = stJson?.optString("node", "")?.removePrefix("WARP-").orEmpty()
+                                if (badNode.isNotBlank() && !profile.isMasque) {
+                                    quarantineEndpoint(badNode, "нет ответа медиа")
+                                }
+                                if (attempt < candidateProfiles.lastIndex) {
+                                    repo.appendLog("Профиль ${profile.key} не прошёл проверку медиа, пробуем следующий...")
+                                }
+                            }
+                        }
+
+                        if (stopRequested || !isActive) return@withLock
+
+                        var chosenProfile = bestGradeAProfile ?: bestFallbackProfile ?: candidateProfiles.first()
+                        var connectedTrace = bestGradeATrace ?: bestFallbackTrace
+
+                        // If we didn't get Grade A on the last attempted profile but have a Grade B fallback earlier, restore it cleanly
+                        if (bestGradeAProfile == null && bestFallbackProfile != null && bestFallbackProfile != candidateProfiles.last()) {
+                            repo.appendLog("Высший профиль перегружен — включаем лучший запасной (${bestFallbackProfile.key})")
+                            startCoreWithProfile(
+                                account = account,
+                                masqueAccount = cachedMasque,
+                                settings = settings,
+                                profile = bestFallbackProfile,
+                                offset = endpointOffset.get(),
+                            )
+                            delay(800)
+                            chosenProfile = bestFallbackProfile
+                            connectedTrace = probeWarpTrace(4_500L) ?: bestFallbackTrace
+                        }
+
+                        if (stopRequested || !isActive) return@withLock
+
+                        // If ALL profiles (including Plan B) completely failed, don't fake CONNECTED!
+                        if (connectedTrace == null && candidateProfiles.size > 1) {
+                            val errMsg = "Узлы WARP не ответили на проверку медиа — проверьте сеть и попробуйте снова"
+                            repo.appendLog(errMsg)
+                            stopTunnelInternal()
+                            repo.updateRuntime {
+                                it.copy(status = TunnelStatus.ERROR, statusDetail = "", errorMessage = errMsg)
+                            }
+                            updateQuickTile()
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                            return@withLock
+                        }
+
+                        masqueFallbackSinceMs = if (chosenProfile.isMasque) System.currentTimeMillis() else 0L
+
+                        val statusJson = runCatching { JSONObject(Prywarpcore.getWarpStatusJson()) }.getOrNull()
+                        val activeNodeFromCore = statusJson?.optString("node", "")
+                            ?.removePrefix("WARP-H2-")
+                            ?.removePrefix("WARP-")
+                            .orEmpty()
+                        val activeNode = connectedTrace?.node?.ifBlank { activeNodeFromCore } ?: activeNodeFromCore
+                        val nodeDelay = statusJson?.optInt("delay", 0)?.takeIf { it > 0 }
+                        val finalLatency = connectedTrace?.latencyMs ?: nodeDelay
+
+                        if (connectedTrace != null) {
+                            val gradeTag = if (connectedTrace.grade >= 2) "OK (4K/медиа)" else "резерв"
+                            repo.appendLog(
+                                "WARP активен [$gradeTag]: ${connectedTrace.colo.ifBlank { "CF" }} · ${chosenProfile.key} · ${connectedTrace.latencyMs} мс"
+                            )
+                        } else {
+                            repo.appendLog("Туннель поднят (${chosenProfile.key})")
+                        }
+
                         repo.updateRuntime {
-                            it.copy(status = TunnelStatus.ERROR, errorMessage = msg)
+                            it.copy(
+                                status = TunnelStatus.CONNECTED,
+                                statusDetail = "",
+                                activeProfile = chosenProfile.key,
+                                activeEndpoint = activeNode,
+                                latencyMs = finalLatency,
+                                warpColo = connectedTrace?.colo.orEmpty(),
+                                warpIp = connectedTrace?.ip.orEmpty(),
+                                errorMessage = "",
+                            )
+                        }
+                        updateQuickTile()
+
+                        val notifText = buildStatusSubtitle(
+                            colo = connectedTrace?.colo.orEmpty(),
+                            profile = chosenProfile.key,
+                            latencyMs = finalLatency,
+                            routeAll = settings.routeAllSites,
+                        )
+                        startForegroundCompat(buildNotification(notifText, true))
+
+                        registerNetworkWatcher()
+                        startHealthMonitor(chosenProfile)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        if (stopRequested) return@withLock
+                        val msg = t.message ?: "Ошибка запуска туннеля"
+                        repo.appendLog("Ошибка: $msg")
+                        stopTunnelInternal()
+                        repo.updateRuntime {
+                            it.copy(status = TunnelStatus.ERROR, statusDetail = "", errorMessage = msg)
                         }
                         updateQuickTile()
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
-                        return@withLock
-                    }
-                    repo.saveWarpAccount(account)
-                    repo.appendLog("Ключ WARP зарегистрирован (${account.ip4})")
-                }
-
-                // 2. Pick AmneziaWG 1.5 profile (auto supports failover across hybrid -> stun -> dns -> bigjunk)
-                val settings = repo.settings.value
-                val candidateProfiles = if (settings.awgProfile == AwgProfile.AUTO) {
-                    val order = AwgProfile.rotationOrder
-                    val startIdx = Math.floorMod(profileIndex.get(), order.size)
-                    List(order.size) { i -> order[(startIdx + i) % order.size] }
-                } else {
-                    listOf(settings.awgProfile)
-                }
-
-                var connectedTrace: TraceResult? = null
-                var chosenProfile = candidateProfiles.first()
-
-                for ((attempt, profile) in candidateProfiles.withIndex()) {
-                    if (!isActive) return@withLock
-                    chosenProfile = profile
-                    if (attempt > 0) {
-                        repo.appendLog("Переключение на профиль AmneziaWG: ${profile.key}...")
-                    } else if (rotateProfile) {
-                        repo.appendLog("Сброс туннеля -> профиль ${profile.key}")
-                    }
-
-                    stopTunnelInternal()
-
-                    val pfd = establishTun(1280, false, settings.appModes)
-                        ?: throw IllegalStateException("Android не выдал VPN-интерфейс (проверьте разрешение VPN)")
-
-                    // Transfer sole FD ownership to mihomo sing-tun so Android fdsan never double-closes
-                    val rawFd = pfd.detachFd()
-                    currentPfd = null
-                    tunOwnedByCore = true
-
-                    val yaml = MihomoConfigBuilder.buildYaml(
-                        account = account,
-                        settings = settings,
-                        domainDb = repo.domainDb,
-                        tunFd = rawFd,
-                        activeProfile = profile,
-                        endpointOffset = endpointOffset.get() + attempt,
-                    )
-
-                    val homeDir = File(filesDir, "mihomo").apply { mkdirs() }.absolutePath
-                    repo.updateRuntime {
-                        it.copy(statusDetail = "Шаг 2/3: Профиль ${profile.title.substringBefore(" (")} (${attempt + 1}/${candidateProfiles.size})...")
-                    }
-                    Prywarpcore.start(homeDir, yaml, createPlatformBridge())
-                    repo.appendLog("Ядро AmneziaWG (${profile.key}) запущено")
-
-                    // Wait briefly for initial handshake & url-test, then verify via 2-step trace probe
-                    delay(600)
-                    repo.updateRuntime {
-                        it.copy(statusDetail = "Шаг 3/3: Проверяем отклик узлов WARP (${profile.key})...")
-                    }
-                    val trace = probeWarpTrace()
-                    if (trace != null) {
-                        connectedTrace = trace
-                        break
-                    } else if (attempt < candidateProfiles.lastIndex) {
-                        repo.appendLog("Профиль ${profile.key} не ответил, пробуем следующий...")
                     }
                 }
-
-                if (!isActive) return@withLock
-
-                val statusJson = runCatching { JSONObject(Prywarpcore.getWarpStatusJson()) }.getOrNull()
-                val activeNodeFromCore = statusJson?.optString("node", "")?.removePrefix("WARP-").orEmpty()
-                val activeNode = connectedTrace?.node?.ifBlank { activeNodeFromCore } ?: activeNodeFromCore
-                val nodeDelay = statusJson?.optInt("delay", 0)?.takeIf { it > 0 }
-                val finalLatency = connectedTrace?.latencyMs ?: nodeDelay
-
-                if (connectedTrace != null) {
-                    repo.appendLog(
-                        "WARP активен: ${connectedTrace.colo.ifBlank { "CF" }} · ${chosenProfile.key} · ${connectedTrace.latencyMs} мс"
-                    )
-                } else {
-                    repo.appendLog(
-                        "Туннель поднят (${chosenProfile.key}), ожидание ответа узла..."
-                    )
-                }
-
-                repo.updateRuntime {
-                    it.copy(
-                        status = TunnelStatus.CONNECTED,
-                        activeProfile = chosenProfile.key,
-                        activeEndpoint = activeNode,
-                        latencyMs = finalLatency,
-                        warpColo = connectedTrace?.colo.orEmpty(),
-                        warpIp = connectedTrace?.ip.orEmpty(),
-                        errorMessage = "",
-                    )
-                }
-                updateQuickTile()
-
-                val notifText = buildStatusSubtitle(
-                    colo = connectedTrace?.colo.orEmpty(),
-                    profile = chosenProfile.key,
-                    latencyMs = finalLatency,
-                    routeAll = settings.routeAllSites,
-                )
-                startForegroundCompat(buildNotification(notifText, true))
-
-                registerNetworkWatcher()
-                startHealthMonitor(chosenProfile)
-                } catch (ce: kotlinx.coroutines.CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    val msg = t.message ?: "Ошибка запуска туннеля"
-                    repo.appendLog("Ошибка: $msg")
-                    stopTunnelInternal()
-                    repo.updateRuntime {
-                        it.copy(status = TunnelStatus.ERROR, errorMessage = msg)
-                    }
-                    updateQuickTile()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                }
+            } finally {
+                transitioning.set(false)
             }
         }
     }
@@ -334,16 +512,45 @@ class PryWarpVpnService : VpnService() {
         monitorJob?.cancel()
         monitorJob = scope.launch {
             var failStreak = 0
-            while (isActive && Prywarpcore.isRunning()) {
-                delay(if (failStreak == 0) 35_000L else 4_000L)
-                val trace = probeWarpTrace()
+            var degradedStreak = 0
+            while (isActive && !stopRequested && Prywarpcore.isRunning()) {
+                delay(if (failStreak == 0 && degradedStreak == 0) 40_000L else 6_000L)
+                if (stopRequested || !Prywarpcore.isRunning()) return@launch
+
+                // In AUTO mode, if we fell back to MASQUE Plan B, try recovering back to high-speed AWG after 5 min
+                if (activeProfile.isMasque &&
+                    repo.settings.value.awgProfile == AwgProfile.AUTO &&
+                    masqueFallbackSinceMs > 0L &&
+                    (System.currentTimeMillis() - masqueFallbackSinceMs) >= 300_000L
+                ) {
+                    repo.appendLog("Пробуем вернуться с Плана Б (HTTP/2) на быстрый AWG...")
+                    quarantinedEndpoints.clear()
+                    profileIndex.set(0)
+                    launchStartTunnel(rotateProfile = false, silentBackground = true)
+                    return@launch
+                }
+
+                val trace = probeWarpTrace(5_500L)
+                if (stopRequested) return@launch
                 val statusJson = runCatching { JSONObject(Prywarpcore.getWarpStatusJson()) }.getOrNull()
-                val node = statusJson?.optString("node", "")?.removePrefix("WARP-").orEmpty()
-                if (trace != null) {
+                val node = statusJson?.optString("node", "")
+                    ?.removePrefix("WARP-H2-")
+                    ?.removePrefix("WARP-")
+                    .orEmpty()
+
+                if (trace != null && trace.grade > 0) {
                     failStreak = 0
+                    val isDegraded = trace.grade < 2 || trace.latencyMs > 2_800
+                    if (isDegraded) {
+                        degradedStreak++
+                    } else {
+                        degradedStreak = 0
+                    }
+
                     repo.updateRuntime {
                         it.copy(
                             status = TunnelStatus.CONNECTED,
+                            statusDetail = "",
                             activeEndpoint = node.ifBlank { it.activeEndpoint },
                             latencyMs = trace.latencyMs,
                             warpColo = trace.colo.ifBlank { it.warpColo },
@@ -358,18 +565,29 @@ class PryWarpVpnService : VpnService() {
                         routeAll = repo.settings.value.routeAllSites,
                     )
                     updateNotification(subtitle, true)
+
+                    // Mirror PC PryWarp: if media/latency stays degraded for 2 consecutive checks, quarantine & rotate!
+                    if (degradedStreak >= 2 && repo.settings.value.awgProfile == AwgProfile.AUTO && !activeProfile.isMasque) {
+                        repo.appendLog("Узел просел (${trace.colo}, ${trace.latencyMs} мс) — подбираем более быстрый...")
+                        quarantineEndpoint(node.ifBlank { trace.node }, "просадка медиа/скорости")
+                        endpointOffset.addAndGet(2)
+                        profileIndex.incrementAndGet()
+                        launchStartTunnel(rotateProfile = true, silentBackground = true)
+                        return@launch
+                    }
                 } else {
                     failStreak++
                     if (failStreak == 1) {
-                        // Gentle flush on first miss, re-check in 4s before rotating
+                        // Gentle flush on first transient miss, re-check in 6s
                         runCatching { Prywarpcore.onNetworkChanged() }
                     } else if (failStreak >= 2) {
-                        repo.appendLog("Узел WARP не отвечает — автоподбор рабочего узла...")
+                        repo.appendLog("Узел WARP перестал отвечать — автоподбор рабочего узла...")
+                        quarantineEndpoint(node, "обрыв связи")
                         if (repo.settings.value.awgProfile == AwgProfile.AUTO) {
                             profileIndex.incrementAndGet()
                         }
                         endpointOffset.addAndGet(2)
-                        launchStartTunnel(rotateProfile = true)
+                        launchStartTunnel(rotateProfile = true, silentBackground = true)
                         return@launch
                     }
                 }
@@ -468,19 +686,34 @@ class PryWarpVpnService : VpnService() {
         }
     }
 
-    private data class TraceResult(val colo: String, val ip: String, val warp: String, val latencyMs: Int, val node: String)
+    private data class TraceResult(
+        val colo: String,
+        val ip: String,
+        val warp: String,
+        val latencyMs: Int,
+        val node: String,
+        val grade: Int,
+        val ytOk: Boolean,
+        val ytMediaOk: Boolean,
+        val tgOk: Boolean,
+    )
 
-    private fun probeWarpTrace(): TraceResult? {
+    private fun probeWarpTrace(timeoutMs: Long = 5_500L): TraceResult? {
         return try {
-            val raw = Prywarpcore.probeWarpTraceJson(4500L)
+            val raw = Prywarpcore.probeWarpTraceJson(timeoutMs)
             val j = JSONObject(raw)
-            if (!j.optBoolean("ok", false)) return null
+            val grade = j.optInt("grade", if (j.optBoolean("ok", false)) 1 else 0)
+            if (grade <= 0) return null
             TraceResult(
                 colo = j.optString("colo", ""),
                 ip = j.optString("ip", ""),
                 warp = j.optString("warp", ""),
                 latencyMs = j.optInt("latency", 0).coerceAtLeast(1),
-                node = j.optString("node", "").removePrefix("WARP-"),
+                node = j.optString("node", "").removePrefix("WARP-H2-").removePrefix("WARP-"),
+                grade = grade,
+                ytOk = j.optBoolean("ytOk", false),
+                ytMediaOk = j.optBoolean("ytMediaOk", false),
+                tgOk = j.optBoolean("tgOk", false),
             )
         } catch (_: Throwable) {
             null
@@ -488,26 +721,31 @@ class PryWarpVpnService : VpnService() {
     }
 
     private fun stopTunnel(userRequested: Boolean) {
+        // Instant non-blocking cancellation so UI button NEVER hangs even if a probe was mid-flight!
+        stopRequested = true
+        transitioning.set(false)
+        runCatching { Prywarpcore.cancelProbe() }
         startJob?.cancel()
         monitorJob?.cancel()
         unregisterNetworkWatcher()
+
+        if (userRequested) {
+            repo.appendLog("Туннель WARP остановлен")
+        }
+        repo.updateRuntime {
+            it.copy(
+                status = TunnelStatus.STOPPED,
+                statusDetail = "",
+                latencyMs = null,
+                errorMessage = "",
+            )
+        }
+        updateQuickTile()
+
         scope.launch {
-            tunnelMutex.withLock {
-                stopTunnelInternal()
-                if (userRequested) {
-                    repo.appendLog("Туннель WARP остановлен")
-                }
-                repo.updateRuntime {
-                    it.copy(
-                        status = TunnelStatus.STOPPED,
-                        latencyMs = null,
-                        errorMessage = "",
-                    )
-                }
-                updateQuickTile()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-            }
+            runCatching { stopTunnelInternal() }
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            runCatching { stopSelf() }
         }
     }
 
@@ -520,9 +758,10 @@ class PryWarpVpnService : VpnService() {
 
     private fun buildStatusSubtitle(colo: String, profile: String, latencyMs: Int?, routeAll: Boolean): String {
         val modeLabel = if (routeAll) "Все сайты" else "Избранные"
+        val profLabel = if (profile == "masque_h2") "HTTP/2" else "AWG $profile"
         val parts = buildList {
             if (colo.isNotBlank()) add(colo)
-            add("AWG $profile")
+            add(profLabel)
             if (latencyMs != null) add("$latencyMs мс")
             add(modeLabel)
         }
@@ -566,6 +805,7 @@ class PryWarpVpnService : VpnService() {
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tile_glasses)
+            .setColor(0xFF3FB950.toInt())
             .setContentTitle(if (active) "PryWarp активен" else "PryWarp")
             .setContentText(text)
             .setOngoing(true)
@@ -573,7 +813,12 @@ class PryWarpVpnService : VpnService() {
             .setOnlyAlertOnce(true)
             .setContentIntent(openIntent)
             .addAction(0, switchLabel, toggleModeIntent)
-            .addAction(0, "Выключить", stopIntent)
+            .addAction(0, if (active) "Выключить" else "Отменить", stopIntent)
+
+        val large = if (active) largeIconOn else largeIconOff
+        if (large != null) {
+            builder.setLargeIcon(large)
+        }
 
         return builder.build()
     }
@@ -606,6 +851,11 @@ class PryWarpVpnService : VpnService() {
 
         private const val CHANNEL_ID = "prywarp_tunnel_channel"
         private const val NOTIF_ID = 10880
+        private const val QUARANTINE_MS = 10L * 60L * 1000L
+
+        private val transitioning = AtomicBoolean(false)
+
+        fun isTransitioning(): Boolean = transitioning.get()
 
         fun sendAction(context: Context, action: String) {
             val intent = Intent(context, PryWarpVpnService::class.java).setAction(action)

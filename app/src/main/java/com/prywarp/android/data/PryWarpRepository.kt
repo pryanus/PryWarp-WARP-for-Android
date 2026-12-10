@@ -103,7 +103,41 @@ class PryWarpRepository(private val context: Context) {
     }
 
     fun clearWarpAccount() {
-        prefs.edit().remove(KEY_WARP_ACCOUNT).apply()
+        prefs.edit()
+            .remove(KEY_WARP_ACCOUNT)
+            .remove(KEY_MASQUE_ACCOUNT)
+            .apply()
+    }
+
+    fun loadMasqueAccount(): MasqueAccount? {
+        val raw = prefs.getString(KEY_MASQUE_ACCOUNT, null) ?: return null
+        return try {
+            val j = JSONObject(raw)
+            val priv = j.optString("privateKey", "")
+            val peer = j.optString("peerPublicKey", "")
+            val ip4 = j.optString("ip4", "")
+            if (priv.isBlank() || peer.isBlank() || ip4.isBlank()) return null
+            MasqueAccount(
+                privateKey = priv,
+                peerPublicKey = peer,
+                ip4 = ip4,
+                ip6 = j.optString("ip6", ""),
+                createdAt = j.optString("createdAt", ""),
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun saveMasqueAccount(account: MasqueAccount) {
+        val j = JSONObject().apply {
+            put("privateKey", account.privateKey)
+            put("peerPublicKey", account.peerPublicKey)
+            put("ip4", account.ip4)
+            put("ip6", account.ip6)
+            put("createdAt", account.createdAt)
+        }
+        prefs.edit().putString(KEY_MASQUE_ACCOUNT, j.toString()).apply()
     }
 
     fun updateSettings(transform: (PryWarpSettings) -> PryWarpSettings): PryWarpSettings {
@@ -430,6 +464,7 @@ class PryWarpRepository(private val context: Context) {
     companion object {
         private const val KEY_SETTINGS = "settings_json"
         private const val KEY_WARP_ACCOUNT = "warp_account_json"
+        private const val KEY_MASQUE_ACCOUNT = "masque_account_json"
         private const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
     }
 }

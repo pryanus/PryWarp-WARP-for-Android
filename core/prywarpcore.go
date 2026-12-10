@@ -43,6 +43,8 @@ var (
 	running      bool
 	activeBridge PlatformBridge
 	logSubOnce   sync.Once
+	probeMu      sync.Mutex
+	probeCancel  context.CancelFunc
 )
 
 func init() {
@@ -216,6 +218,16 @@ func OnNetworkChanged() {
 	tunnel.OnSuspend()
 }
 
+// CancelProbe immediately interrupts any running ProbeWarpTraceJson call so Stop/Cancel never blocks.
+func CancelProbe() {
+	probeMu.Lock()
+	c := probeCancel
+	probeMu.Unlock()
+	if c != nil {
+		c()
+	}
+}
+
 // GetWarpStatusJson returns active WARP node name and delay info as JSON.
 func GetWarpStatusJson() string {
 	proxies := tunnel.Proxies()
@@ -227,7 +239,7 @@ func GetWarpStatusJson() string {
 	delay := uint16(0)
 	if child := warpProxy.Unwrap(&C.Metadata{}, false); child != nil {
 		nowName = child.Name()
-		delay = child.LastDelayForTestUrl("https://www.gstatic.com/generate_204")
+		delay = child.LastDelayForTestUrl("https://www.youtube.com/generate_204")
 		if delay == 0 {
 			delay = child.LastDelayForTestUrl("https://www.cloudflare.com/cdn-cgi/trace")
 		}
@@ -263,104 +275,221 @@ func dialViaWarpTLS(ctx context.Context, warpProxy C.Proxy, host string) (net.Co
 	return tlsConn, nil
 }
 
-// ProbeWarpTraceJson performs a 2-step liveness check directly through the WARP proxy group:
-// 1) GET https://www.cloudflare.com/cdn-cgi/trace (verifies WARP exit colo & IP)
-// 2) GET https://cp.cloudflare.com/generate_204 (catches mobile mid-stream teardown)
+func isLocalFilteredColo(colo string) bool {
+	switch strings.ToUpper(strings.TrimSpace(colo)) {
+	case "DME", "LED", "SVX", "OVB", "KJA", "ROV", "KZN", "UFA", "KUF":
+		return true
+	default:
+		return false
+	}
+}
+
+// ProbeWarpTraceJson performs a 4-way real media & exit quality probe directly through WARP:
+// 1) cloudflare.com/cdn-cgi/trace (verifies WARP active + non-local European exit COLO)
+// 2) youtube.com/generate_204 (verifies video service reachability & real latency)
+// 3) i.ytimg.com thumbnail fetch (verifies actual image/media download)
+// 4) telegram.org HEAD (verifies messenger/icons reachability)
+// Returns grade=2 (full pass on all media + European exit), grade=1 (partial fallback), grade=0 (dead).
 func ProbeWarpTraceJson(timeoutMs int) string {
 	if timeoutMs < 2000 {
-		timeoutMs = 6000
+		timeoutMs = 5500
 	}
 	proxies := tunnel.Proxies()
 	warpProxy, ok := proxies["WARP"]
 	if !ok || warpProxy == nil {
-		return `{"ok":false,"error":"no WARP group"}`
+		return `{"ok":false,"grade":0,"error":"no WARP group"}`
 	}
 
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
-	defer cancel()
+	probeMu.Lock()
+	probeCancel = cancel
+	probeMu.Unlock()
+	defer func() {
+		probeMu.Lock()
+		probeCancel = nil
+		probeMu.Unlock()
+		cancel()
+	}()
 
-	// Step 1: Cloudflare trace directly over WARP
-	conn1, err := dialViaWarpTLS(ctx, warpProxy, "www.cloudflare.com")
-	if err != nil {
-		out, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
-		return string(out)
-	}
-	defer conn1.Close()
+	var (
+		wg        sync.WaitGroup
+		resMu     sync.Mutex
+		traceOk   bool
+		kv        = map[string]string{}
+		traceMs   = 0
+		ytOk      bool
+		ytMs      = 0
+		ytMediaOk bool
+		tgOk      bool
+		firstErr  string
+	)
 
-	req1, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.cloudflare.com/cdn-cgi/trace", nil)
-	req1.Header.Set("User-Agent", "PryWarp-Android/1.0")
-	req1.Header.Set("Connection", "close")
-	if err := req1.Write(conn1); err != nil {
-		out, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
-		return string(out)
-	}
-	resp1, err := http.ReadResponse(bufio.NewReader(conn1), req1)
-	if err != nil {
-		out, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
-		return string(out)
-	}
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp1.Body, 4096))
-	_ = resp1.Body.Close()
+	wg.Add(4)
 
-	latencyMs := int(time.Since(started).Milliseconds())
-	if latencyMs < 1 {
-		latencyMs = 1
-	}
-
-	kv := map[string]string{}
-	for _, line := range strings.Split(string(bodyBytes), "\n") {
-		if k, v, found := strings.Cut(strings.TrimSpace(line), "="); found {
-			kv[k] = v
+	// 1. Cloudflare WARP trace
+	go func() {
+		defer wg.Done()
+		c, err := dialViaWarpTLS(ctx, warpProxy, "www.cloudflare.com")
+		if err != nil {
+			resMu.Lock()
+			if firstErr == "" {
+				firstErr = err.Error()
+			}
+			resMu.Unlock()
+			return
 		}
-	}
-
-	// Step 2: Verify real end-to-end exit speed via gstatic generate_204 (fast external 204 outside Cloudflare edge)
-	// Falls back to cp.cloudflare.com only if gstatic returns an unexpected status while tunnel is alive.
-	alive2 := false
-	extStart := time.Now()
-	if conn2, err2 := dialViaWarpTLS(ctx, warpProxy, "www.gstatic.com"); err2 == nil {
-		req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.gstatic.com/generate_204", nil)
-		req2.Header.Set("User-Agent", "PryWarp-Android/1.0")
-		req2.Header.Set("Connection", "close")
-		if req2.Write(conn2) == nil {
-			if resp2, rerr := http.ReadResponse(bufio.NewReader(conn2), req2); rerr == nil {
-				alive2 = resp2.StatusCode == 204 || (resp2.StatusCode >= 200 && resp2.StatusCode < 400)
-				_ = resp2.Body.Close()
+		defer c.Close()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.cloudflare.com/cdn-cgi/trace", nil)
+		req.Header.Set("User-Agent", "PryWarp-Android/1.0")
+		req.Header.Set("Connection", "close")
+		if req.Write(c) != nil {
+			return
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(c), req)
+		if err != nil {
+			return
+		}
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		el := int(time.Since(started).Milliseconds())
+		if el < 1 {
+			el = 1
+		}
+		localKv := map[string]string{}
+		for _, line := range strings.Split(string(bodyBytes), "\n") {
+			if k, v, found := strings.Cut(strings.TrimSpace(line), "="); found {
+				localKv[k] = v
 			}
 		}
-		_ = conn2.Close()
-	}
-	if alive2 {
-		extMs := int(time.Since(extStart).Milliseconds())
-		if extMs > 0 {
-			latencyMs = extMs
+		resMu.Lock()
+		kv = localKv
+		traceMs = el
+		traceOk = resp.StatusCode == 200 && (localKv["warp"] == "on" || localKv["warp"] == "plus") && (localKv["colo"] != "" || localKv["ip"] != "")
+		resMu.Unlock()
+	}()
+
+	// 2. YouTube generate_204 (real latency & reachability)
+	go func() {
+		defer wg.Done()
+		st := time.Now()
+		c, err := dialViaWarpTLS(ctx, warpProxy, "www.youtube.com")
+		if err != nil {
+			return
 		}
-	} else if conn3, err3 := dialViaWarpTLS(ctx, warpProxy, "cp.cloudflare.com"); err3 == nil {
-		req3, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://cp.cloudflare.com/generate_204", nil)
-		req3.Header.Set("Connection", "close")
-		if req3.Write(conn3) == nil {
-			if resp3, rerr := http.ReadResponse(bufio.NewReader(conn3), req3); rerr == nil {
-				alive2 = resp3.StatusCode == 204 || (resp3.StatusCode >= 200 && resp3.StatusCode < 400)
-				_ = resp3.Body.Close()
+		defer c.Close()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.youtube.com/generate_204", nil)
+		req.Header.Set("User-Agent", "PryWarp-Android/1.0")
+		req.Header.Set("Connection", "close")
+		if req.Write(c) != nil {
+			return
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(c), req)
+		if err != nil {
+			return
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode == 204 || (resp.StatusCode >= 200 && resp.StatusCode < 400) {
+			el := int(time.Since(st).Milliseconds())
+			if el < 1 {
+				el = 1
 			}
+			resMu.Lock()
+			ytOk = true
+			ytMs = el
+			resMu.Unlock()
 		}
-		_ = conn3.Close()
-	}
+	}()
+
+	// 3. Real YouTube thumbnail download (~3KB) to confirm media CDN actually loads
+	go func() {
+		defer wg.Done()
+		c, err := dialViaWarpTLS(ctx, warpProxy, "i.ytimg.com")
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg", nil)
+		req.Header.Set("User-Agent", "PryWarp-Android/1.0")
+		req.Header.Set("Connection", "close")
+		if req.Write(c) != nil {
+			return
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(c), req)
+		if err != nil {
+			return
+		}
+		n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 32768))
+		_ = resp.Body.Close()
+		if resp.StatusCode == 200 && n > 500 {
+			resMu.Lock()
+			ytMediaOk = true
+			resMu.Unlock()
+		}
+	}()
+
+	// 4. Telegram reachability check
+	go func() {
+		defer wg.Done()
+		c, err := dialViaWarpTLS(ctx, warpProxy, "telegram.org")
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodHead, "https://telegram.org/", nil)
+		req.Header.Set("User-Agent", "PryWarp-Android/1.0")
+		req.Header.Set("Connection", "close")
+		if req.Write(c) != nil {
+			return
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(c), req)
+		if err != nil {
+			return
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+			resMu.Lock()
+			tgOk = true
+			resMu.Unlock()
+		}
+	}()
+
+	wg.Wait()
 
 	nodeName := ""
 	if child := warpProxy.Unwrap(&C.Metadata{}, false); child != nil {
 		nodeName = child.Name()
 	}
 
-	isOk := resp1.StatusCode == 200 && (kv["colo"] != "" || kv["ip"] != "") && alive2
+	colo := kv["colo"]
+	finalMs := ytMs
+	if finalMs <= 0 {
+		finalMs = traceMs
+	}
+	if finalMs <= 0 {
+		finalMs = int(time.Since(started).Milliseconds())
+	}
+
+	grade := 0
+	if traceOk && ytOk && ytMediaOk && tgOk && !isLocalFilteredColo(colo) {
+		grade = 2 // Grade A: full media + Telegram + non-local exit
+	} else if traceOk && (ytOk || ytMediaOk || tgOk) {
+		grade = 1 // Grade B: fallback-only if no Grade A profile exists
+	}
+
 	out, _ := json.Marshal(map[string]any{
-		"ok":      isOk,
-		"colo":    kv["colo"],
-		"ip":      kv["ip"],
-		"warp":    kv["warp"],
-		"latency": latencyMs,
-		"node":    nodeName,
+		"ok":        grade > 0,
+		"grade":     grade,
+		"colo":      colo,
+		"ip":        kv["ip"],
+		"warp":      kv["warp"],
+		"latency":   finalMs,
+		"ytMs":      ytMs,
+		"ytOk":      ytOk,
+		"ytMediaOk": ytMediaOk,
+		"tgOk":      tgOk,
+		"node":      nodeName,
+		"error":     firstErr,
 	})
 	return string(out)
 }
