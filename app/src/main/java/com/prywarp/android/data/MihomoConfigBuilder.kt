@@ -2,27 +2,36 @@ package com.prywarp.android.data
 
 object MihomoConfigBuilder {
 
-    // Verified Cloudflare WARP AmneziaWG endpoints: 18 nodes across 11 subnets & 10 non-2408 UDP ports
-    // for long-term resilience if individual carrier subnets or ports become filtered.
+    // Curated 20-endpoint Cloudflare WARP pool:
+    // Top 12 prioritize verified European-exit (ARN/FRA) branches with full media & 4K throughput,
+    // followed by 8 multi-subnet reserve cushion nodes for regional ISP diversity.
     val AWG_ENDPOINTS: List<Pair<String, Int>> = listOf(
-        "162.159.192.8" to 500,
-        "162.159.195.2" to 500,
-        "188.114.99.224" to 1002,
-        "188.114.97.170" to 854,
-        "188.114.98.224" to 939,
-        "162.159.195.15" to 894,
-        "188.114.97.1" to 894,
-        "162.159.192.1" to 894,
-        "162.159.193.5" to 4500,
-        "162.159.193.10" to 1701,
-        "188.114.96.3" to 878,
         "188.114.96.191" to 859,
-        "188.114.98.36" to 890,
-        "188.114.99.50" to 908,
+        "188.114.97.66" to 880,
+        "162.159.192.18" to 928,
+        "188.114.96.3" to 878,
+        "188.114.97.170" to 854,
+        "188.114.97.1" to 894,
+        "8.39.125.4" to 854,
+        "188.114.96.1" to 500,
+        "188.114.97.12" to 939,
+        "162.159.192.8" to 500,
+        "162.159.192.1" to 894,
+        "8.39.125.10" to 894,
+        // Reserve multi-subnet cushion
+        "162.159.195.2" to 500,
+        "162.159.195.15" to 894,
+        "162.159.193.5" to 4500,
+        "188.114.98.224" to 939,
+        "188.114.99.224" to 1002,
         "8.6.112.4" to 500,
         "8.34.70.4" to 894,
         "8.35.211.4" to 939,
-        "8.39.125.4" to 854,
+    )
+
+    val MASQUE_ENDPOINTS: List<Pair<String, Int>> = listOf(
+        "162.159.198.2" to 443,
+        "162.159.198.1" to 443,
     )
 
     const val LOCAL_SOCKS_PORT = 10880
@@ -34,11 +43,13 @@ object MihomoConfigBuilder {
         tunFd: Int,
         activeProfile: AwgProfile,
         endpointOffset: Int = 0,
+        quarantinedEndpoints: Set<String> = emptySet(),
+        masqueAccount: MasqueAccount? = null,
     ): String {
         val sb = StringBuilder(16_384)
         // Always use automatic optimal MTU 1280 (zero IPv4/LTE fragmentation, identical to PC PryWarp)
         val mtu = 1280
-        val profile = if (activeProfile == AwgProfile.AUTO) AwgProfile.BIGJUNK else activeProfile
+        val profile = if (activeProfile == AwgProfile.AUTO) AwgProfile.TURBO else activeProfile
 
         sb.appendLine("mixed-port: $LOCAL_SOCKS_PORT")
         sb.appendLine("bind-address: 127.0.0.1")
@@ -121,63 +132,93 @@ object MihomoConfigBuilder {
         sb.appendLine("    - tcp://any:53")
         sb.appendLine()
 
-        // Proxies: 8 Cloudflare WARP AmneziaWG 1.5 endpoints
+        // Proxies: either MASQUE HTTP/2 Plan B (TCP:443) or curated AmneziaWG 1.5 UDP pool
         sb.appendLine("proxies:")
         val proxyNames = mutableListOf<String>()
-        val n = AWG_ENDPOINTS.size
-        val reservedStr = account.reserved.joinToString(", ", prefix = "[", postfix = "]")
-        for (i in 0 until n) {
-            val (srv, port) = AWG_ENDPOINTS[(endpointOffset + i) % n]
-            val pname = "WARP-$srv:$port"
-            proxyNames.add(pname)
-            sb.appendLine("  - name: \"$pname\"")
-            sb.appendLine("    type: wireguard")
-            sb.appendLine("    server: $srv")
-            sb.appendLine("    port: $port")
-            sb.appendLine("    ip: ${account.ip4}")
-            if (account.ip6.isNotBlank()) {
-                // Inside encrypted WARP tunnel, Cloudflare IPv6 egress is faster & less throttled on YouTube (same as PC PryWarp)
-                sb.appendLine("    ipv6: ${account.ip6}")
-                sb.appendLine("    ip-version: ipv6-prefer")
-            } else {
-                sb.appendLine("    ip-version: ipv4")
+        if (profile.isMasque && masqueAccount != null) {
+            for ((srv, port) in MASQUE_ENDPOINTS) {
+                val pname = "WARP-H2-$srv:$port"
+                proxyNames.add(pname)
+                sb.appendLine("  - name: \"$pname\"")
+                sb.appendLine("    type: masque")
+                sb.appendLine("    server: $srv")
+                sb.appendLine("    port: $port")
+                sb.appendLine("    network: h2")
+                sb.appendLine("    sni: www.apple.com")
+                sb.appendLine("    private-key: \"${masqueAccount.privateKey}\"")
+                sb.appendLine("    public-key: \"${masqueAccount.peerPublicKey}\"")
+                sb.appendLine("    ip: ${masqueAccount.ip4}")
+                if (masqueAccount.ip6.isNotBlank()) {
+                    sb.appendLine("    ipv6: ${masqueAccount.ip6}")
+                    sb.appendLine("    ip-version: ipv6-prefer")
+                } else {
+                    sb.appendLine("    ip-version: ipv4")
+                }
+                sb.appendLine("    udp: true")
+                sb.appendLine("    mtu: $mtu")
+                sb.appendLine("    remote-dns-resolve: true")
+                sb.appendLine("    dns: [1.1.1.1, 1.0.0.1]")
             }
-            sb.appendLine("    private-key: \"${account.privateKey}\"")
-            sb.appendLine("    public-key: \"${account.peerPublicKey}\"")
-            sb.appendLine("    reserved: $reservedStr")
-            sb.appendLine("    udp: true")
-            sb.appendLine("    mtu: $mtu")
-            sb.appendLine("    persistent-keepalive: 20")
-            sb.appendLine("    remote-dns-resolve: true")
-            sb.appendLine("    dns: [1.1.1.1, 1.0.0.1]")
-            sb.appendLine("    amnezia-wg-option:")
-            sb.appendLine("      jc: ${profile.jc}")
-            sb.appendLine("      jmin: ${profile.jmin}")
-            sb.appendLine("      jmax: ${profile.jmax}")
-            sb.appendLine("      s1: 0")
-            sb.appendLine("      s2: 0")
-            sb.appendLine("      h1: 1")
-            sb.appendLine("      h2: 2")
-            sb.appendLine("      h3: 3")
-            sb.appendLine("      h4: 4")
-            if (!profile.i1.isNullOrBlank()) {
-                sb.appendLine("      i1: \"${profile.i1}\"")
-            }
-            if (!profile.i2.isNullOrBlank()) {
-                sb.appendLine("      i2: \"${profile.i2}\"")
+        } else {
+            val n = AWG_ENDPOINTS.size
+            val rotated = List(n) { i -> AWG_ENDPOINTS[(endpointOffset + i) % n] }
+            val filtered = rotated.filterNot { (srv, port) -> "$srv:$port" in quarantinedEndpoints }
+            val activePool = if (filtered.size >= 4) filtered else rotated
+            val reservedStr = account.reserved.joinToString(", ", prefix = "[", postfix = "]")
+            for ((srv, port) in activePool) {
+                val pname = "WARP-$srv:$port"
+                proxyNames.add(pname)
+                sb.appendLine("  - name: \"$pname\"")
+                sb.appendLine("    type: wireguard")
+                sb.appendLine("    server: $srv")
+                sb.appendLine("    port: $port")
+                sb.appendLine("    ip: ${account.ip4}")
+                if (account.ip6.isNotBlank()) {
+                    // Inside encrypted WARP tunnel, Cloudflare IPv6 egress is faster & less throttled on video (same as PC PryWarp)
+                    sb.appendLine("    ipv6: ${account.ip6}")
+                    sb.appendLine("    ip-version: ipv6-prefer")
+                } else {
+                    sb.appendLine("    ip-version: ipv4")
+                }
+                sb.appendLine("    private-key: \"${account.privateKey}\"")
+                sb.appendLine("    public-key: \"${account.peerPublicKey}\"")
+                sb.appendLine("    reserved: $reservedStr")
+                sb.appendLine("    udp: true")
+                sb.appendLine("    mtu: $mtu")
+                sb.appendLine("    persistent-keepalive: 20")
+                sb.appendLine("    remote-dns-resolve: true")
+                sb.appendLine("    dns: [1.1.1.1, 1.0.0.1]")
+                sb.appendLine("    amnezia-wg-option:")
+                sb.appendLine("      jc: ${profile.jc}")
+                sb.appendLine("      jmin: ${profile.jmin}")
+                sb.appendLine("      jmax: ${profile.jmax}")
+                sb.appendLine("      s1: 0")
+                sb.appendLine("      s2: 0")
+                sb.appendLine("      h1: 1")
+                sb.appendLine("      h2: 2")
+                sb.appendLine("      h3: 3")
+                sb.appendLine("      h4: 4")
+                if (!profile.i1.isNullOrBlank()) {
+                    sb.appendLine("      i1: \"${profile.i1}\"")
+                }
+                if (!profile.i2.isNullOrBlank()) {
+                    sb.appendLine("      i2: \"${profile.i2}\"")
+                }
             }
         }
         sb.appendLine()
 
+        // Test REAL end-to-end media reachability (youtube.com/generate_204, identical to PC PryWarp):
+        // automatically eliminates dead local-colo (DME) nodes and locks onto the fastest European node!
         sb.appendLine("proxy-groups:")
         sb.appendLine("  - name: WARP")
         sb.appendLine("    type: url-test")
-        sb.appendLine("    url: \"https://www.gstatic.com/generate_204\"")
+        sb.appendLine("    url: \"https://www.youtube.com/generate_204\"")
         sb.appendLine("    expected-status: 204")
-        sb.appendLine("    interval: 120")
+        sb.appendLine("    interval: 90")
         sb.appendLine("    timeout: 3500")
         sb.appendLine("    max-failed-times: 2")
-        sb.appendLine("    tolerance: 80")
+        sb.appendLine("    tolerance: 70")
         sb.appendLine("    lazy: false")
         sb.appendLine("    proxies:")
         for (pname in proxyNames) {
