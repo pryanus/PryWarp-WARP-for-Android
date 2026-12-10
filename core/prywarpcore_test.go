@@ -1,12 +1,18 @@
 package prywarpcore
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/metacubex/mihomo/hub/executor"
+	"github.com/metacubex/mihomo/tunnel"
 )
 
 func buildSampleYaml(profile string, i1 string, i2 string, routeAll bool) string {
@@ -75,9 +81,10 @@ sniffer:
 
 tun:
   enable: true
-  stack: gvisor
+  stack: mips
+  congestion-controller: bbr
   file-descriptor: 42
-  mtu: 1280
+  mtu: 9000
   auto-route: false
   auto-detect-interface: false
   strict-route: false
@@ -102,9 +109,12 @@ proxies:
     reserved: [1, 2, 3]
     udp: true
     mtu: 1280
-    persistent-keepalive: 25
+    persistent-keepalive: 0
     remote-dns-resolve: true
     dns: [1.1.1.1, 1.0.0.1]
+    ip-stack:
+      mode: mips
+      congestion-controller: bbr
     amnezia-wg-option:
       jc: 7
       jmin: 80
@@ -130,11 +140,11 @@ proxy-groups:
     type: url-test
     url: "https://www.youtube.com/generate_204"
     expected-status: 204
-    interval: 120
+    interval: 240
     timeout: 3500
     max-failed-times: 2
-    tolerance: 80
-    lazy: false
+    tolerance: 70
+    lazy: true
     proxies:
 `)
 	for _, n := range names {
@@ -290,4 +300,155 @@ rules:
 func TestCancelProbeSafety(t *testing.T) {
 	CancelProbe()
 	CancelProbe()
+}
+
+func TestLiveQualityProbeSleepWakeAndVideoBuffer(t *testing.T) {
+	rawReg := RegisterWarpAccountJson()
+	var acc struct {
+		OK            bool   `json:"ok"`
+		PrivateKey    string `json:"privateKey"`
+		PeerPublicKey string `json:"peerPublicKey"`
+		IP4           string `json:"ip4"`
+		IP6           string `json:"ip6"`
+		Reserved      []int  `json:"reserved"`
+		Error         string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(rawReg), &acc); err != nil || !acc.OK {
+		t.Fatalf("warp reg failed: %v %s", err, acc.Error)
+	}
+
+	// Give Cloudflare edge ~1.8s to propagate newly registered key (matches PryWarpVpnService)
+	time.Sleep(1800 * time.Millisecond)
+
+	// Production-identical single active WireGuard peer with mipstack + BBR + keepalive:0 + select group
+	// (eliminates WireGuard roaming conflicts & slashes idle battery drain!)
+	yml := fmt.Sprintf(`mixed-port: 0
+allow-lan: false
+mode: rule
+log-level: error
+ipv6: true
+tcp-concurrent: true
+keep-alive-interval: 30
+keep-alive-idle: 120
+proxies:
+  - name: "WARP-188.114.97.45:878"
+    type: wireguard
+    server: 188.114.97.45
+    port: 878
+    ip: %s
+    ipv6: %s
+    ip-version: ipv6-prefer
+    private-key: "%s"
+    public-key: "%s"
+    reserved: [%d, %d, %d]
+    udp: true
+    mtu: 1280
+    persistent-keepalive: 0
+    remote-dns-resolve: true
+    dns: [1.1.1.1, 1.0.0.1]
+    ip-stack:
+      mode: mips
+      congestion-controller: bbr
+    amnezia-wg-option:
+      jc: 5
+      jmin: 50
+      jmax: 320
+      s1: 0
+      s2: 0
+      h1: 1
+      h2: 2
+      h3: 3
+      h4: 4
+      i1: "<r 96>"
+      i2: "<r 48>"
+
+proxy-groups:
+  - name: WARP
+    type: select
+    proxies:
+      - "WARP-188.114.97.45:878"
+
+rules:
+  - MATCH,WARP
+`, acc.IP4, acc.IP6, acc.PrivateKey, acc.PeerPublicKey, acc.Reserved[0], acc.Reserved[1], acc.Reserved[2])
+
+	cfg, err := executor.ParseWithBytes([]byte(yml))
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	executor.ApplyConfig(cfg, true)
+	defer func() {
+		executor.Shutdown()
+		tunnel.OnSuspend()
+	}()
+
+	time.Sleep(200 * time.Millisecond)
+
+	// 1. Run real 5-way quality + 512KB speed probe
+	raw1 := ProbeWarpQualityJson(6500, 524288)
+	var p1 struct {
+		OK        bool    `json:"ok"`
+		Grade     int     `json:"grade"`
+		Colo      string  `json:"colo"`
+		Latency   int     `json:"latency"`
+		SpeedMbps float64 `json:"speedMbps"`
+		Node      string  `json:"node"`
+		YtOk      bool    `json:"ytOk"`
+		YtMediaOk bool    `json:"ytMediaOk"`
+		TgOk      bool    `json:"tgOk"`
+	}
+	if err := json.Unmarshal([]byte(raw1), &p1); err != nil {
+		t.Fatalf("probe1 json error: %v", err)
+	}
+	t.Logf("STARTUP PROBE: grade=%d colo=%s node=%s ytMs=%d speed=%.1f Mbps yt=%v img=%v tg=%v",
+		p1.Grade, p1.Colo, p1.Node, p1.Latency, p1.SpeedMbps, p1.YtOk, p1.YtMediaOk, p1.TgOk)
+	if p1.Grade < 2 || p1.SpeedMbps < 4.0 {
+		t.Fatalf("expected Grade A (>=4 Mbps) on startup, got raw=%s", raw1)
+	}
+
+	// 3. Simulate phone sleep/Doze wake -> OnNetworkChanged() -> instant recovery probe!
+	tunnel.OnSuspend()
+	time.Sleep(350 * time.Millisecond)
+	raw2 := ProbeWarpQualityJson(6000, 262144)
+	var p2 map[string]any
+	_ = json.Unmarshal([]byte(raw2), &p2)
+	t.Logf("POST-WAKE RECOVERY PROBE: grade=%v colo=%v node=%v ytMs=%v speed=%v Mbps",
+		p2["grade"], p2["colo"], p2["node"], p2["latency"], p2["speedMbps"])
+	if g, _ := p2["grade"].(float64); g < 2 {
+		t.Fatalf("post-wake recovery failed: %s", raw2)
+	}
+
+	// 4. Simulate ahead-of-time video buffering (3 consecutive 3MB chunks = 9MB) after wake
+	wp := tunnel.Proxies()["WARP"]
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	st := time.Now()
+	var totalBytes int64
+	for i := 0; i < 3; i++ {
+		c, dErr := dialViaWarpTLS(ctx, wp, "speed.cloudflare.com")
+		if dErr != nil {
+			t.Fatalf("video chunk %d dial failed: %v", i, dErr)
+		}
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://speed.cloudflare.com/__down?bytes=3000000&v=%d", i), nil)
+		req.Header.Set("Connection", "close")
+		if req.Write(c) != nil {
+			_ = c.Close()
+			t.Fatalf("video chunk %d write failed", i)
+		}
+		resp, rErr := http.ReadResponse(bufio.NewReaderSize(c, 64*1024), req)
+		if rErr != nil {
+			_ = c.Close()
+			t.Fatalf("video chunk %d read failed: %v", i, rErr)
+		}
+		n, _ := io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		_ = c.Close()
+		totalBytes += n
+	}
+	dur := time.Since(st).Seconds()
+	mbps := (float64(totalBytes) * 8.0) / (dur * 1_000_000.0)
+	t.Logf("POST-WAKE 9MB VIDEO BUFFERING: %.2f Mbps (bytes=%d in %.2fs)", mbps, totalBytes, dur)
+	if mbps < 15.0 {
+		t.Fatalf("video buffering too slow: %.2f Mbps", mbps)
+	}
 }

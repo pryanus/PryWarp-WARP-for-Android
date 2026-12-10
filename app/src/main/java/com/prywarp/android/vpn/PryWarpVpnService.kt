@@ -4,9 +4,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
@@ -16,6 +18,7 @@ import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.service.quicksettings.TileService
 import androidx.core.app.NotificationCompat
 import com.prywarp.android.MainActivity
@@ -44,6 +47,7 @@ import prywarpcore.Prywarpcore
 import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -54,6 +58,7 @@ class PryWarpVpnService : VpnService() {
     private val tunnelMutex = Mutex()
     private var startJob: Job? = null
     private var monitorJob: Job? = null
+    private var wakeRecoveryJob: Job? = null
     private var tunOwnedByCore = false
     private var currentPfd: ParcelFileDescriptor? = null
 
@@ -62,17 +67,26 @@ class PryWarpVpnService : VpnService() {
     private val uidPackageCache = LinkedHashMap<Int, String>(64, 0.75f, true)
     private val quarantinedEndpoints = ConcurrentHashMap<String, Long>()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var powerReceiver: BroadcastReceiver? = null
+
     @Volatile
     private var lastNetworkHandle: Long = -1L
     @Volatile
     private var stopRequested: Boolean = false
     @Volatile
     private var masqueFallbackSinceMs: Long = 0L
+    @Volatile
+    private var screenOffSinceMs: Long = 0L
+    @Volatile
+    private var lastWakeCheckMs: Long = 0L
     private var netRecoveryJob: Job? = null
 
     private val repo by lazy { PryWarpApp.instance.repository }
     private val connectivityManager by lazy {
         getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    }
+    private val powerManager by lazy {
+        getSystemService(Context.POWER_SERVICE) as PowerManager
     }
     private val largeIconOn by lazy {
         runCatching { BitmapFactory.decodeResource(resources, R.drawable.ic_prywarp_on) }.getOrNull()
@@ -84,11 +98,13 @@ class PryWarpVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
+        registerPowerReceiver()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                repo.setWantConnected(false)
                 stopTunnel(userRequested = true)
                 return START_NOT_STICKY
             }
@@ -101,9 +117,10 @@ class PryWarpVpnService : VpnService() {
                 return START_STICKY
             }
             ACTION_ROTATE -> {
+                repo.setWantConnected(true)
                 quarantineCurrentEndpoint("ручной сброс узла")
                 profileIndex.incrementAndGet()
-                endpointOffset.addAndGet(2)
+                endpointOffset.addAndGet(1)
                 launchStartTunnel(rotateProfile = true, silentBackground = false)
                 return START_STICKY
             }
@@ -114,7 +131,16 @@ class PryWarpVpnService : VpnService() {
                 }
                 return START_STICKY
             }
+            ACTION_WAKE_CHECK -> {
+                if (Prywarpcore.isRunning() && !stopRequested && !transitioning.get()) {
+                    triggerWakeRecovery("возврат в приложение", forceCheck = true)
+                } else if (repo.isWantConnected() && !transitioning.get() && !stopRequested) {
+                    launchStartTunnel(rotateProfile = false, silentBackground = false)
+                }
+                return START_STICKY
+            }
             else -> {
+                repo.setWantConnected(true)
                 launchStartTunnel(rotateProfile = false, silentBackground = false)
                 return START_STICKY
             }
@@ -122,6 +148,7 @@ class PryWarpVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        repo.setWantConnected(false)
         repo.appendLog("VPN отозван системой")
         stopTunnel(userRequested = false)
         super.onRevoke()
@@ -131,17 +158,132 @@ class PryWarpVpnService : VpnService() {
         transitioning.set(false)
         stopRequested = true
         runCatching { Prywarpcore.cancelProbe() }
+        unregisterPowerReceiver()
         unregisterNetworkWatcher()
         stopTunnelInternal()
         scope.cancel()
         super.onDestroy()
     }
 
+    private fun isScreenInteractive(): Boolean =
+        runCatching { powerManager.isInteractive }.getOrDefault(true)
+
+    private fun registerPowerReceiver() {
+        if (powerReceiver != null) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+            }
+        }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        screenOffSinceMs = System.currentTimeMillis()
+                    }
+                    Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                        val sleptMs = if (screenOffSinceMs > 0L) System.currentTimeMillis() - screenOffSinceMs else 0L
+                        screenOffSinceMs = 0L
+                        if (sleptMs >= 20_000L) {
+                            triggerWakeRecovery("пробуждение экрана (${sleptMs / 1000}с)", forceCheck = false)
+                        }
+                    }
+                    PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !powerManager.isDeviceIdleMode) {
+                            triggerWakeRecovery("выход из Doze-сна", forceCheck = true)
+                        }
+                    }
+                }
+            }
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(receiver, filter)
+            }
+            powerReceiver = receiver
+        }
+    }
+
+    private fun unregisterPowerReceiver() {
+        wakeRecoveryJob?.cancel()
+        wakeRecoveryJob = null
+        powerReceiver?.let { r ->
+            runCatching { unregisterReceiver(r) }
+        }
+        powerReceiver = null
+    }
+
+    private fun triggerWakeRecovery(reason: String, forceCheck: Boolean) {
+        if (stopRequested || transitioning.get() || !Prywarpcore.isRunning()) return
+        val now = System.currentTimeMillis()
+        if (!forceCheck && (now - lastWakeCheckMs) < 12_000L) return
+        lastWakeCheckMs = now
+
+        wakeRecoveryJob?.cancel()
+        wakeRecoveryJob = scope.launch {
+            if (stopRequested || transitioning.get() || !Prywarpcore.isRunning()) return@launch
+            // Flush any OS sockets that became stale while radio/CPU slept during Doze
+            runCatching { Prywarpcore.onNetworkChanged() }
+            delay(350L)
+            if (stopRequested || transitioning.get() || !Prywarpcore.isRunning()) return@launch
+
+            val trace = probeWarpQuality(timeoutMs = 5_000L, speedBytes = SPEED_SAMPLE_LIGHT_BYTES)
+            if (stopRequested || transitioning.get()) return@launch
+
+            val curProfileKey = repo.runtime.value.activeProfile
+            val curNode = trace?.node?.ifBlank { repo.runtime.value.activeEndpoint } ?: repo.runtime.value.activeEndpoint
+
+            if (trace == null || trace.grade == 0) {
+                repo.appendLog("После сна ($reason) узел не ответил — быстро переподключаем WARP...")
+                quarantineEndpoint(curNode, "обрыв после сна")
+                endpointOffset.addAndGet(1)
+                launchStartTunnel(rotateProfile = false, silentBackground = true)
+            } else if (trace.grade < 2 &&
+                repo.settings.value.awgProfile == AwgProfile.AUTO &&
+                curProfileKey != AwgProfile.MASQUE_H2.key
+            ) {
+                val spd = trace.speedMbps?.let { String.format(Locale.US, "%.1f Мбит/с", it) } ?: "низкая"
+                repo.appendLog("После сна скорость просела ($spd) — подбираем быстрый узел...")
+                quarantineEndpoint(curNode, "низкая скорость после сна")
+                endpointOffset.addAndGet(1)
+                profileIndex.incrementAndGet()
+                launchStartTunnel(rotateProfile = true, silentBackground = true)
+            } else {
+                repo.updateRuntime {
+                    it.copy(
+                        status = TunnelStatus.CONNECTED,
+                        statusDetail = "",
+                        latencyMs = trace.latencyMs,
+                        speedMbps = trace.speedMbps ?: it.speedMbps,
+                        warpColo = trace.colo.ifBlank { it.warpColo },
+                        warpIp = trace.ip.ifBlank { it.warpIp },
+                        activeEndpoint = curNode.ifBlank { it.activeEndpoint },
+                        errorMessage = "",
+                    )
+                }
+                val subtitle = buildStatusSubtitle(
+                    colo = trace.colo.ifBlank { repo.runtime.value.warpColo },
+                    profile = curProfileKey.ifBlank { "turbo" },
+                    latencyMs = trace.latencyMs,
+                    speedMbps = trace.speedMbps,
+                    routeAll = repo.settings.value.routeAllSites,
+                )
+                updateNotification(subtitle, true)
+            }
+        }
+    }
+
     private fun pruneAndGetQuarantine(): Set<String> {
         val now = System.currentTimeMillis()
         quarantinedEndpoints.entries.removeIf { it.value <= now }
-        // Always leave at least 4 active endpoints in pool
-        if (MihomoConfigBuilder.AWG_ENDPOINTS.size - quarantinedEndpoints.size < 4 && quarantinedEndpoints.isNotEmpty()) {
+        // Always leave at least 6 active endpoints in the 24-endpoint pool
+        if (MihomoConfigBuilder.AWG_ENDPOINTS.size - quarantinedEndpoints.size < 6 && quarantinedEndpoints.isNotEmpty()) {
             val newest = quarantinedEndpoints.maxByOrNull { it.value }
             quarantinedEndpoints.clear()
             if (newest != null) quarantinedEndpoints[newest.key] = newest.value
@@ -182,12 +324,12 @@ class PryWarpVpnService : VpnService() {
                 runCatching { Prywarpcore.onNetworkChanged() }
                 netRecoveryJob?.cancel()
                 netRecoveryJob = scope.launch {
-                    delay(1_500)
+                    delay(1_400)
                     if (!Prywarpcore.isRunning() || stopRequested) return@launch
-                    val trace = probeWarpTrace(5_000L)
+                    val trace = probeWarpQuality(timeoutMs = 5_000L, speedBytes = 0)
                     if (trace == null || trace.grade == 0) {
                         repo.appendLog("После смены сети узел не ответил — переподключаем WARP...")
-                        endpointOffset.addAndGet(1)
+                        endpointOffset.addAndGet(2)
                         launchStartTunnel(rotateProfile = false, silentBackground = true)
                     } else {
                         repo.updateRuntime {
@@ -225,7 +367,7 @@ class PryWarpVpnService : VpnService() {
         offset: Int,
     ) {
         stopTunnelInternal()
-        val pfd = establishTun(1280, false, settings.appModes)
+        val pfd = establishTun(MihomoConfigBuilder.LOCAL_TUN_MTU, false, settings.appModes)
             ?: throw IllegalStateException("Android не выдал VPN-интерфейс (проверьте разрешение VPN)")
 
         // Transfer sole FD ownership to mihomo sing-tun so Android fdsan never double-closes
@@ -255,6 +397,7 @@ class PryWarpVpnService : VpnService() {
     ) {
         stopRequested = false
         runCatching { Prywarpcore.cancelProbe() }
+        wakeRecoveryJob?.cancel()
         startJob?.cancel()
         monitorJob?.cancel()
         transitioning.set(true)
@@ -300,12 +443,14 @@ class PryWarpVpnService : VpnService() {
                             }
                             repo.saveWarpAccount(account)
                             repo.appendLog("Ключ WARP зарегистрирован (${account.ip4})")
+                            // Give Cloudflare Anycast edge ~1.5s to propagate newly registered WireGuard key
+                            delay(1_500)
                         }
 
                         if (stopRequested || !isActive) return@withLock
 
                         // 2. Build candidate profile order:
-                        // In AUTO: TURBO -> BIGJUNK -> QUIC -> HYBRID -> MASQUE_H2 (Plan B TCP:443!)
+                        // In AUTO: TURBO -> DNS -> HYBRID -> BIGJUNK -> MASQUE_H2 (Plan B TCP:443!)
                         val settings = repo.settings.value
                         val candidateProfiles = if (settings.awgProfile == AwgProfile.AUTO) {
                             val order = AwgProfile.rotationOrder
@@ -319,17 +464,17 @@ class PryWarpVpnService : VpnService() {
                         var bestGradeAProfile: AwgProfile? = null
                         var bestFallbackTrace: TraceResult? = null
                         var bestFallbackProfile: AwgProfile? = null
+                        var bestFallbackOffset = endpointOffset.get()
                         var cachedMasque: MasqueAccount? = repo.loadMasqueAccount()
 
                         for ((attempt, profile) in candidateProfiles.withIndex()) {
                             if (stopRequested || !isActive) return@withLock
 
                             if (profile.isMasque) {
-                                // Only enroll MASQUE Plan B on-demand when all UDP profiles failed to reach Grade A
                                 if (cachedMasque == null) {
                                     if (!silentBackground) {
                                         repo.updateRuntime {
-                                            it.copy(statusDetail = "План Б: Регистрируем ключ HTTP/2 (TCP:443)...")
+                                            it.copy(statusDetail = "Резерв: Регистрируем ключ HTTP/2 (TCP:443)...")
                                         }
                                     }
                                     val mqRes = WarpRegistrar.registerMasqueAccount()
@@ -337,13 +482,14 @@ class PryWarpVpnService : VpnService() {
                                     if (cachedMasque != null) {
                                         repo.saveMasqueAccount(cachedMasque)
                                     } else {
-                                        repo.appendLog("План Б HTTP/2 недоступен: ${mqRes.exceptionOrNull()?.message ?: "ошибка"}")
+                                        repo.appendLog("Резервный HTTP/2 недоступен: ${mqRes.exceptionOrNull()?.message ?: "ошибка"}")
                                         continue
                                     }
                                 }
                             }
 
                             val shortLabel = profile.title.substringBefore(" (")
+                            val curOffset = endpointOffset.get() + attempt
                             if (!silentBackground) {
                                 repo.updateRuntime {
                                     it.copy(statusDetail = "Подбор: $shortLabel (${attempt + 1}/${candidateProfiles.size})...")
@@ -360,40 +506,45 @@ class PryWarpVpnService : VpnService() {
                                 masqueAccount = cachedMasque,
                                 settings = settings,
                                 profile = profile,
-                                offset = endpointOffset.get() + attempt,
+                                offset = curOffset,
                             )
 
-                            // Give mihomo url-test (~1.1s) to evaluate youtube.com/generate_204 across 20 nodes
-                            // and automatically discard local DME nodes before our 4-way media probe!
-                            delay(1_150)
+                            // Single clean peer starts immediately with zero url-test wait or roaming clash
+                            delay(200)
                             if (stopRequested || !isActive) return@withLock
 
                             if (!silentBackground) {
                                 repo.updateRuntime {
-                                    it.copy(statusDetail = "Проверка медиа (YouTube + превью + TG): $shortLabel...")
+                                    it.copy(statusDetail = "Проверка медиа и скорости: $shortLabel...")
                                 }
                             }
 
-                            val trace = probeWarpTrace(5_500L)
+                            // 5-way check: trace + YouTube + thumbnails + Telegram + 512KB real speed test!
+                            val trace = probeWarpQuality(timeoutMs = 6_000L, speedBytes = SPEED_SAMPLE_START_BYTES)
                             if (stopRequested || !isActive) return@withLock
 
                             if (trace != null && trace.grade >= 2) {
-                                // Grade A: YouTube + thumbnails + Telegram ALL green + European exit!
+                                // Grade A: YouTube + thumbnails + Telegram ALL green + EU exit + speed >= 4 Mbps!
                                 bestGradeATrace = trace
                                 bestGradeAProfile = profile
                                 break
                             } else if (trace != null && trace.grade == 1) {
-                                // Grade B (partial/congested): keep as fallback cushion ONLY if no Grade A exists
+                                // Grade B (partial or slow): keep fastest one as fallback ONLY if no Grade A exists
+                                val spdTxt = trace.speedMbps?.let { String.format(Locale.US, "%.1f Мбит/с", it) } ?: "0"
                                 val reason = buildString {
                                     if (trace.colo.isNotBlank()) append("colo=${trace.colo} ")
-                                    append("yt=${trace.ytOk} img=${trace.ytMediaOk} tg=${trace.tgOk}")
+                                    append("yt=${trace.ytOk} img=${trace.ytMediaOk} tg=${trace.tgOk} spd=$spdTxt")
                                 }
-                                repo.appendLog("Профиль ${profile.key} частичный ($reason) — ищем лучше...")
-                                if (bestFallbackTrace == null || trace.latencyMs < bestFallbackTrace.latencyMs) {
+                                repo.appendLog("Профиль ${profile.key} слабоват ($reason) — ищем быстрее...")
+                                val isBetterFallback = bestFallbackTrace == null ||
+                                    ((trace.speedMbps ?: 0.0) > (bestFallbackTrace.speedMbps ?: 0.0) + 1.0) ||
+                                    ((trace.speedMbps ?: 0.0) == (bestFallbackTrace.speedMbps ?: 0.0) &&
+                                        trace.latencyMs < bestFallbackTrace.latencyMs)
+                                if (isBetterFallback) {
                                     bestFallbackTrace = trace
                                     bestFallbackProfile = profile
+                                    bestFallbackOffset = curOffset
                                 }
-                                // If user manually picked a single fixed profile, accept it without looping
                                 if (candidateProfiles.size == 1) break
                             } else {
                                 val stJson = runCatching { JSONObject(Prywarpcore.getWarpStatusJson()) }.getOrNull()
@@ -402,7 +553,7 @@ class PryWarpVpnService : VpnService() {
                                     quarantineEndpoint(badNode, "нет ответа медиа")
                                 }
                                 if (attempt < candidateProfiles.lastIndex) {
-                                    repo.appendLog("Профиль ${profile.key} не прошёл проверку медиа, пробуем следующий...")
+                                    repo.appendLog("Профиль ${profile.key} не прошёл проверку, пробуем следующий...")
                                 }
                             }
                         }
@@ -412,26 +563,26 @@ class PryWarpVpnService : VpnService() {
                         var chosenProfile = bestGradeAProfile ?: bestFallbackProfile ?: candidateProfiles.first()
                         var connectedTrace = bestGradeATrace ?: bestFallbackTrace
 
-                        // If we didn't get Grade A on the last attempted profile but have a Grade B fallback earlier, restore it cleanly
+                        // If we didn't get Grade A on the last attempted profile but have a better Grade B fallback earlier, restore it cleanly
                         if (bestGradeAProfile == null && bestFallbackProfile != null && bestFallbackProfile != candidateProfiles.last()) {
-                            repo.appendLog("Высший профиль перегружен — включаем лучший запасной (${bestFallbackProfile.key})")
+                            repo.appendLog("Сеть загружена — включаем лучший доступный профиль (${bestFallbackProfile.key})")
                             startCoreWithProfile(
                                 account = account,
                                 masqueAccount = cachedMasque,
                                 settings = settings,
                                 profile = bestFallbackProfile,
-                                offset = endpointOffset.get(),
+                                offset = bestFallbackOffset,
                             )
                             delay(800)
                             chosenProfile = bestFallbackProfile
-                            connectedTrace = probeWarpTrace(4_500L) ?: bestFallbackTrace
+                            connectedTrace = probeWarpQuality(timeoutMs = 4_500L, speedBytes = 0) ?: bestFallbackTrace
                         }
 
                         if (stopRequested || !isActive) return@withLock
 
                         // If ALL profiles (including Plan B) completely failed, don't fake CONNECTED!
                         if (connectedTrace == null && candidateProfiles.size > 1) {
-                            val errMsg = "Узлы WARP не ответили на проверку медиа — проверьте сеть и попробуйте снова"
+                            val errMsg = "Узлы WARP не ответили на проверку — проверьте интернет и попробуйте снова"
                             repo.appendLog(errMsg)
                             stopTunnelInternal()
                             repo.updateRuntime {
@@ -453,11 +604,13 @@ class PryWarpVpnService : VpnService() {
                         val activeNode = connectedTrace?.node?.ifBlank { activeNodeFromCore } ?: activeNodeFromCore
                         val nodeDelay = statusJson?.optInt("delay", 0)?.takeIf { it > 0 }
                         val finalLatency = connectedTrace?.latencyMs ?: nodeDelay
+                        val finalSpeed = connectedTrace?.speedMbps
 
                         if (connectedTrace != null) {
-                            val gradeTag = if (connectedTrace.grade >= 2) "OK (4K/медиа)" else "резерв"
+                            val gradeTag = if (connectedTrace.grade >= 2) "OK · BBR" else "резерв"
+                            val spdLog = finalSpeed?.let { String.format(Locale.US, " · %.1f Мбит/с", it) }.orEmpty()
                             repo.appendLog(
-                                "WARP активен [$gradeTag]: ${connectedTrace.colo.ifBlank { "CF" }} · ${chosenProfile.key} · ${connectedTrace.latencyMs} мс"
+                                "WARP активен [$gradeTag]: ${connectedTrace.colo.ifBlank { "CF" }} · ${chosenProfile.key} · ${connectedTrace.latencyMs} мс$spdLog"
                             )
                         } else {
                             repo.appendLog("Туннель поднят (${chosenProfile.key})")
@@ -470,6 +623,7 @@ class PryWarpVpnService : VpnService() {
                                 activeProfile = chosenProfile.key,
                                 activeEndpoint = activeNode,
                                 latencyMs = finalLatency,
+                                speedMbps = finalSpeed,
                                 warpColo = connectedTrace?.colo.orEmpty(),
                                 warpIp = connectedTrace?.ip.orEmpty(),
                                 errorMessage = "",
@@ -481,6 +635,7 @@ class PryWarpVpnService : VpnService() {
                             colo = connectedTrace?.colo.orEmpty(),
                             profile = chosenProfile.key,
                             latencyMs = finalLatency,
+                            speedMbps = finalSpeed,
                             routeAll = settings.routeAllSites,
                         )
                         startForegroundCompat(buildNotification(notifText, true))
@@ -513,24 +668,48 @@ class PryWarpVpnService : VpnService() {
         monitorJob = scope.launch {
             var failStreak = 0
             var degradedStreak = 0
-            while (isActive && !stopRequested && Prywarpcore.isRunning()) {
-                delay(if (failStreak == 0 && degradedStreak == 0) 40_000L else 6_000L)
-                if (stopRequested || !Prywarpcore.isRunning()) return@launch
+            var activeTick = 0
+            var lastSleepCheckMs = System.currentTimeMillis()
 
-                // In AUTO mode, if we fell back to MASQUE Plan B, try recovering back to high-speed AWG after 5 min
-                if (activeProfile.isMasque &&
+            while (isActive && !stopRequested && Prywarpcore.isRunning()) {
+                val interactive = isScreenInteractive()
+                if (!interactive) {
+                    // Battery-safe sleep mode: DO NOT fire 40s HTTPS probes while the screen is off!
+                    // Keep the tunnel alive at near-0% CPU; onDeviceWake() verifies immediately when screen turns on.
+                    delay(60_000L)
+                    if (stopRequested || !Prywarpcore.isRunning()) return@launch
+                    val now = System.currentTimeMillis()
+                    if (isScreenInteractive() || (now - lastSleepCheckMs) < SLEEP_LIGHT_CHECK_MS) {
+                        continue
+                    }
+                    lastSleepCheckMs = now
+                } else {
+                    delay(if (failStreak == 0 && degradedStreak == 0) ACTIVE_HEALTH_INTERVAL_MS else 7_000L)
+                    if (stopRequested || !Prywarpcore.isRunning()) return@launch
+                    if (!isScreenInteractive()) continue
+                }
+
+                // In AUTO mode, if we fell back to MASQUE HTTP/2, try recovering back to high-speed AWG after 5 min (while awake)
+                if (isScreenInteractive() &&
+                    activeProfile.isMasque &&
                     repo.settings.value.awgProfile == AwgProfile.AUTO &&
                     masqueFallbackSinceMs > 0L &&
                     (System.currentTimeMillis() - masqueFallbackSinceMs) >= 300_000L
                 ) {
-                    repo.appendLog("Пробуем вернуться с Плана Б (HTTP/2) на быстрый AWG...")
+                    repo.appendLog("Пробуем вернуться с резервного HTTP/2 на быстрый AWG...")
                     quarantinedEndpoints.clear()
                     profileIndex.set(0)
                     launchStartTunnel(rotateProfile = false, silentBackground = true)
                     return@launch
                 }
 
-                val trace = probeWarpTrace(5_500L)
+                activeTick++
+                // Sample lightweight 256KB speed every 3rd active cycle (~3 min) or immediately if recovering from lag
+                val shouldCheckSpeed = isScreenInteractive() &&
+                    (activeTick % 3 == 0 || degradedStreak > 0 || (repo.runtime.value.latencyMs ?: 0) > 1_200)
+                val speedBytes = if (shouldCheckSpeed) SPEED_SAMPLE_LIGHT_BYTES else 0
+
+                val trace = probeWarpQuality(timeoutMs = 5_500L, speedBytes = speedBytes)
                 if (stopRequested) return@launch
                 val statusJson = runCatching { JSONObject(Prywarpcore.getWarpStatusJson()) }.getOrNull()
                 val node = statusJson?.optString("node", "")
@@ -540,7 +719,8 @@ class PryWarpVpnService : VpnService() {
 
                 if (trace != null && trace.grade > 0) {
                     failStreak = 0
-                    val isDegraded = trace.grade < 2 || trace.latencyMs > 2_800
+                    val slowSpeed = trace.speedMbps != null && trace.speedMbps < MIN_HEALTHY_SPEED_MBPS
+                    val isDegraded = trace.grade < 2 || trace.latencyMs > 2_500 || slowSpeed
                     if (isDegraded) {
                         degradedStreak++
                     } else {
@@ -553,6 +733,7 @@ class PryWarpVpnService : VpnService() {
                             statusDetail = "",
                             activeEndpoint = node.ifBlank { it.activeEndpoint },
                             latencyMs = trace.latencyMs,
+                            speedMbps = trace.speedMbps ?: it.speedMbps,
                             warpColo = trace.colo.ifBlank { it.warpColo },
                             warpIp = trace.ip.ifBlank { it.warpIp },
                             errorMessage = "",
@@ -562,15 +743,20 @@ class PryWarpVpnService : VpnService() {
                         colo = trace.colo,
                         profile = activeProfile.key,
                         latencyMs = trace.latencyMs,
+                        speedMbps = trace.speedMbps ?: repo.runtime.value.speedMbps,
                         routeAll = repo.settings.value.routeAllSites,
                     )
                     updateNotification(subtitle, true)
 
-                    // Mirror PC PryWarp: if media/latency stays degraded for 2 consecutive checks, quarantine & rotate!
-                    if (degradedStreak >= 2 && repo.settings.value.awgProfile == AwgProfile.AUTO && !activeProfile.isMasque) {
-                        repo.appendLog("Узел просел (${trace.colo}, ${trace.latencyMs} мс) — подбираем более быстрый...")
-                        quarantineEndpoint(node.ifBlank { trace.node }, "просадка медиа/скорости")
-                        endpointOffset.addAndGet(2)
+                    // If speed/media stays degraded for 2 consecutive checks while active, quarantine & rotate!
+                    if (degradedStreak >= 2 &&
+                        repo.settings.value.awgProfile == AwgProfile.AUTO &&
+                        !activeProfile.isMasque
+                    ) {
+                        val spdInfo = trace.speedMbps?.let { String.format(Locale.US, ", %.1f Мбит/с", it) }.orEmpty()
+                        repo.appendLog("Узел просел (${trace.colo}, ${trace.latencyMs} мс$spdInfo) — переключаемся на более быстрый...")
+                        quarantineEndpoint(node.ifBlank { trace.node }, "просадка скорости/медиа")
+                        endpointOffset.addAndGet(1)
                         profileIndex.incrementAndGet()
                         launchStartTunnel(rotateProfile = true, silentBackground = true)
                         return@launch
@@ -578,7 +764,7 @@ class PryWarpVpnService : VpnService() {
                 } else {
                     failStreak++
                     if (failStreak == 1) {
-                        // Gentle flush on first transient miss, re-check in 6s
+                        // Gentle socket flush on first transient miss, re-check in 7s
                         runCatching { Prywarpcore.onNetworkChanged() }
                     } else if (failStreak >= 2) {
                         repo.appendLog("Узел WARP перестал отвечать — автоподбор рабочего узла...")
@@ -586,7 +772,7 @@ class PryWarpVpnService : VpnService() {
                         if (repo.settings.value.awgProfile == AwgProfile.AUTO) {
                             profileIndex.incrementAndGet()
                         }
-                        endpointOffset.addAndGet(2)
+                        endpointOffset.addAndGet(1)
                         launchStartTunnel(rotateProfile = true, silentBackground = true)
                         return@launch
                     }
@@ -602,7 +788,7 @@ class PryWarpVpnService : VpnService() {
     ): ParcelFileDescriptor? {
         val builder = Builder()
             .setSession("PryWarp")
-            .setMtu(mtu.coerceIn(1280, 1420))
+            .setMtu(mtu.coerceIn(1280, 9000))
             .addAddress("198.18.0.1", 30)
             .addRoute("0.0.0.0", 0)
             .addDnsServer("198.18.0.2")
@@ -691,6 +877,7 @@ class PryWarpVpnService : VpnService() {
         val ip: String,
         val warp: String,
         val latencyMs: Int,
+        val speedMbps: Double?,
         val node: String,
         val grade: Int,
         val ytOk: Boolean,
@@ -698,17 +885,19 @@ class PryWarpVpnService : VpnService() {
         val tgOk: Boolean,
     )
 
-    private fun probeWarpTrace(timeoutMs: Long = 5_500L): TraceResult? {
+    private fun probeWarpQuality(timeoutMs: Long = 5_500L, speedBytes: Int = 0): TraceResult? {
         return try {
-            val raw = Prywarpcore.probeWarpTraceJson(timeoutMs)
+            val raw = Prywarpcore.probeWarpQualityJson(timeoutMs, speedBytes.toLong())
             val j = JSONObject(raw)
             val grade = j.optInt("grade", if (j.optBoolean("ok", false)) 1 else 0)
             if (grade <= 0) return null
+            val rawSpeed = j.optDouble("speedMbps", 0.0)
             TraceResult(
                 colo = j.optString("colo", ""),
                 ip = j.optString("ip", ""),
                 warp = j.optString("warp", ""),
                 latencyMs = j.optInt("latency", 0).coerceAtLeast(1),
+                speedMbps = if (speedBytes > 0 && rawSpeed > 0.0) rawSpeed else null,
                 node = j.optString("node", "").removePrefix("WARP-H2-").removePrefix("WARP-"),
                 grade = grade,
                 ytOk = j.optBoolean("ytOk", false),
@@ -725,6 +914,7 @@ class PryWarpVpnService : VpnService() {
         stopRequested = true
         transitioning.set(false)
         runCatching { Prywarpcore.cancelProbe() }
+        wakeRecoveryJob?.cancel()
         startJob?.cancel()
         monitorJob?.cancel()
         unregisterNetworkWatcher()
@@ -737,6 +927,7 @@ class PryWarpVpnService : VpnService() {
                 status = TunnelStatus.STOPPED,
                 statusDetail = "",
                 latencyMs = null,
+                speedMbps = null,
                 errorMessage = "",
             )
         }
@@ -756,13 +947,20 @@ class PryWarpVpnService : VpnService() {
         currentPfd = null
     }
 
-    private fun buildStatusSubtitle(colo: String, profile: String, latencyMs: Int?, routeAll: Boolean): String {
+    private fun buildStatusSubtitle(
+        colo: String,
+        profile: String,
+        latencyMs: Int?,
+        speedMbps: Double?,
+        routeAll: Boolean,
+    ): String {
         val modeLabel = if (routeAll) "Все сайты" else "Избранные"
         val profLabel = if (profile == "masque_h2") "HTTP/2" else "AWG $profile"
         val parts = buildList {
             if (colo.isNotBlank()) add(colo)
             add(profLabel)
             if (latencyMs != null) add("$latencyMs мс")
+            if (speedMbps != null && speedMbps >= 1.0) add("${speedMbps.toInt()} Мбит/с")
             add(modeLabel)
         }
         return parts.joinToString(" · ")
@@ -800,26 +998,26 @@ class PryWarpVpnService : VpnService() {
             Intent(this, PryWarpVpnService::class.java).setAction(ACTION_TOGGLE_MODE),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val routeAll = repo.settings.value.routeAllSites
-        val switchLabel = if (routeAll) "К избранным" else "Ко всем сайтам"
+        val modeActionTitle = if (repo.settings.value.routeAllSites) "Только избранные" else "Ко всем сайтам"
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tile_glasses)
-            .setColor(0xFF3FB950.toInt())
-            .setContentTitle(if (active) "PryWarp активен" else "PryWarp")
+            .setColor(if (active) 0xFF3FB950.toInt() else 0xFF8B949E.toInt())
+            .setContentTitle(if (active) "PryWarp активен" else "PryWarp подключается")
             .setContentText(text)
             .setOngoing(true)
-            .setSilent(true)
             .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(openIntent)
-            .addAction(0, switchLabel, toggleModeIntent)
-            .addAction(0, if (active) "Выключить" else "Отменить", stopIntent)
+            .addAction(0, modeActionTitle, toggleModeIntent)
+            .addAction(0, "Выключить", stopIntent)
 
         val large = if (active) largeIconOn else largeIconOff
         if (large != null) {
             builder.setLargeIcon(large)
         }
-
         return builder.build()
     }
 
@@ -838,20 +1036,28 @@ class PryWarpVpnService : VpnService() {
 
     private fun updateQuickTile() {
         runCatching {
-            TileService.requestListeningState(this, ComponentName(this, PryWarpTileService::class.java))
+            TileService.requestListeningState(
+                this,
+                ComponentName(this, PryWarpTileService::class.java),
+            )
         }
     }
 
     companion object {
-        const val ACTION_START = "com.prywarp.android.START"
-        const val ACTION_STOP = "com.prywarp.android.STOP"
-        const val ACTION_RELOAD = "com.prywarp.android.RELOAD"
-        const val ACTION_ROTATE = "com.prywarp.android.ROTATE"
-        const val ACTION_TOGGLE_MODE = "com.prywarp.android.TOGGLE_MODE"
-
-        private const val CHANNEL_ID = "prywarp_tunnel_channel"
-        private const val NOTIF_ID = 10880
+        const val ACTION_START = "com.prywarp.android.ACTION_START"
+        const val ACTION_STOP = "com.prywarp.android.ACTION_STOP"
+        const val ACTION_RELOAD = "com.prywarp.android.ACTION_RELOAD"
+        const val ACTION_ROTATE = "com.prywarp.android.ACTION_ROTATE"
+        const val ACTION_TOGGLE_MODE = "com.prywarp.android.ACTION_TOGGLE_MODE"
+        const val ACTION_WAKE_CHECK = "com.prywarp.android.ACTION_WAKE_CHECK"
+        private const val CHANNEL_ID = "prywarp_vpn_channel"
+        private const val NOTIF_ID = 7071
         private const val QUARANTINE_MS = 10L * 60L * 1000L
+        private const val ACTIVE_HEALTH_INTERVAL_MS = 60_000L
+        private const val SLEEP_LIGHT_CHECK_MS = 15L * 60L * 1000L
+        private const val SPEED_SAMPLE_START_BYTES = 524_288   // 512 KB on connect/rotate
+        private const val SPEED_SAMPLE_LIGHT_BYTES = 262_144   // 256 KB on periodic speed check
+        private const val MIN_HEALTHY_SPEED_MBPS = 3.0
 
         private val transitioning = AtomicBoolean(false)
 
@@ -860,9 +1066,13 @@ class PryWarpVpnService : VpnService() {
         fun sendAction(context: Context, action: String) {
             val intent = Intent(context, PryWarpVpnService::class.java).setAction(action)
             if (action == ACTION_STOP) {
-                context.startService(intent)
+                runCatching { context.startService(intent) }
             } else {
-                context.startForegroundService(intent)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
             }
         }
     }

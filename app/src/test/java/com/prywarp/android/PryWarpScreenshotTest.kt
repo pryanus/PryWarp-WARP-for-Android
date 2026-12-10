@@ -39,15 +39,16 @@ class PryWarpScreenshotTest {
 
     private val sampleRuntimeConnected = TunnelRuntimeState(
         status = TunnelStatus.CONNECTED,
-        activeProfile = "bigjunk",
-        activeEndpoint = "162.159.192.8:500",
+        activeProfile = "turbo",
+        activeEndpoint = "162.159.192.10:880",
         latencyMs = 42,
-        warpColo = "FRA",
+        speedMbps = 32.4,
+        warpColo = "ARN",
         warpIp = "104.28.214.19",
         logs = listOf(
             "[11:42:01] Ключ WARP зарегистрирован (172.16.0.2)",
-            "[11:42:02] Ядро AmneziaWG (bigjunk) запущено",
-            "[11:42:03] WARP активен: FRA · bigjunk · 42 мс",
+            "[11:42:02] Ядро AmneziaWG (turbo) запущено",
+            "[11:42:03] WARP активен [OK · BBR]: ARN · turbo · 42 мс · 32.4 Мбит/с",
         ),
     )
 
@@ -173,5 +174,24 @@ class PryWarpScreenshotTest {
             }
         }
         saveScreenshot("screen_04_settings_tab.png")
+    }
+
+    @Test
+    fun render05BatteryBanner() {
+        composeRule.setContent {
+            PryWarpTheme {
+                PryWarpScreenContent(
+                    settings = PryWarpSettings(
+                        routeAllSites = false,
+                        customRules = sampleCustomRules,
+                    ),
+                    runtime = sampleRuntimeConnected,
+                    installedApps = sampleApps,
+                    isBatteryUnrestricted = false,
+                    initialTab = MainTab.SITES,
+                )
+            }
+        }
+        saveScreenshot("screen_05_battery_banner.png")
     }
 }

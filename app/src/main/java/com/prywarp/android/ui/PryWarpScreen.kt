@@ -1,10 +1,5 @@
 package com.prywarp.android.ui
 
-import android.content.Context
-import android.content.Intent
-import android.net.Uri
-import android.os.PowerManager
-import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -59,7 +54,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
@@ -95,6 +89,9 @@ private enum class AppFilter { ALL, WARP, BYPASS }
 @Composable
 fun PryWarpScreen(
     repo: PryWarpRepository,
+    isBatteryUnrestricted: Boolean = true,
+    onRequestBatteryUnrestricted: () -> Unit = {},
+    onOpenAppBatterySettings: () -> Unit = {},
     onToggleTunnel: () -> Unit,
     onRotateTunnel: () -> Unit,
     onReloadTunnelIfActive: () -> Unit,
@@ -117,6 +114,9 @@ fun PryWarpScreen(
         runtime = runtime,
         installedApps = installedApps,
         updateState = updateState,
+        isBatteryUnrestricted = isBatteryUnrestricted,
+        onRequestBatteryUnrestricted = onRequestBatteryUnrestricted,
+        onOpenAppBatterySettings = onOpenAppBatterySettings,
         scanningDomain = scanningDomain,
         toastMessage = toastMessage,
         onToggleTunnel = onToggleTunnel,
@@ -243,6 +243,9 @@ internal fun PryWarpScreenContent(
     runtime: TunnelRuntimeState,
     installedApps: List<InstalledAppInfo>,
     updateState: UpdateCheckState = UpdateCheckState(),
+    isBatteryUnrestricted: Boolean = true,
+    onRequestBatteryUnrestricted: () -> Unit = {},
+    onOpenAppBatterySettings: () -> Unit = {},
     scanningDomain: String? = null,
     toastMessage: String = "",
     initialTab: MainTab = MainTab.SITES,
@@ -277,6 +280,7 @@ internal fun PryWarpScreenContent(
     var appSearch by remember { mutableStateOf("") }
     var appFilter by remember { mutableStateOf(AppFilter.ALL) }
     var showAppPicker by remember { mutableStateOf(initialPickerOpen) }
+    var batteryBannerDismissed by remember { mutableStateOf(false) }
 
     LaunchedEffect(activeTab, showAppPicker) {
         if ((activeTab == MainTab.APPS || showAppPicker) && installedApps.isEmpty()) {
@@ -310,6 +314,14 @@ internal fun PryWarpScreenContent(
             onToggle = onToggleTunnel,
             onRotate = onRotateTunnel,
         )
+
+        // 2b. Startup Battery Restriction Check Banner (shown immediately if OS limits background work)
+        if (!isBatteryUnrestricted && !batteryBannerDismissed) {
+            BatteryRestrictionBanner(
+                onFix = onRequestBatteryUnrestricted,
+                onDismiss = { batteryBannerDismissed = true },
+            )
+        }
 
         // 3. Prominent Route Mode Switcher (Selected <-> All sites)
         RouteModeCard(
@@ -368,6 +380,9 @@ internal fun PryWarpScreenContent(
                     settings = settings,
                     runtime = runtime,
                     updateState = updateState,
+                    isBatteryUnrestricted = isBatteryUnrestricted,
+                    onRequestBatteryUnrestricted = onRequestBatteryUnrestricted,
+                    onOpenAppBatterySettings = onOpenAppBatterySettings,
                     onSelectProfile = onSelectProfile,
                     onResetWarpKey = onResetWarpKey,
                     onExportJson = onExportJson,
@@ -499,6 +514,7 @@ private fun TunnelStatusCard(
             }
             add(profLabel)
             runtime.latencyMs?.let { add("$it мс") }
+            runtime.speedMbps?.takeIf { it >= 1.0 }?.let { add("${it.toInt()} Мбит/с") }
             if (runtime.activeEndpoint.isNotBlank()) add(runtime.activeEndpoint)
         }.joinToString(" · ")
 
@@ -871,9 +887,9 @@ private fun SitesTab(
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = "Листайте вправо →",
+                            text = "← →",
                             color = PryColors.TextDim,
-                            fontSize = 11.5.sp,
+                            fontSize = 12.sp,
                         )
                     }
                     Row(
@@ -1467,10 +1483,76 @@ private fun CopyGlyphIcon(
 }
 
 @Composable
+private fun BatteryRestrictionBanner(
+    onFix: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(PryColors.Surface)
+            .border(1.dp, PryColors.Warn.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(PryColors.Warn)
+            )
+            Text(
+                text = "Ограничение батареи активно",
+                color = PryColors.Warn,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+        Text(
+            text = "Во сне Android может отключить WARP. Выберите «Нет ограничений» — в простое приложение почти не тратит заряд.",
+            color = PryColors.TextMuted,
+            fontSize = 12.sp,
+            lineHeight = 16.sp,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Button(
+                onClick = onFix,
+                shape = RoundedCornerShape(8.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = PryColors.Blue,
+                    contentColor = Color.White,
+                ),
+                border = BorderStroke(1.dp, PryColors.BlueBorder),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                modifier = Modifier.height(34.dp),
+            ) {
+                Text("Снять ограничение", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+            }
+            CompactOutlineButton(
+                text = "Позже",
+                onClick = onDismiss,
+            )
+        }
+    }
+}
+
+@Composable
 private fun SettingsTab(
     settings: PryWarpSettings,
     runtime: TunnelRuntimeState,
     updateState: UpdateCheckState,
+    isBatteryUnrestricted: Boolean,
+    onRequestBatteryUnrestricted: () -> Unit,
+    onOpenAppBatterySettings: () -> Unit,
     onSelectProfile: (AwgProfile) -> Unit,
     onResetWarpKey: () -> Unit,
     onExportJson: () -> Unit,
@@ -1481,13 +1563,6 @@ private fun SettingsTab(
     onOpenUrl: (String) -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
-    val context = LocalContext.current
-    val isBatteryUnrestricted = remember(context) {
-        runCatching {
-            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
-            pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
-        }.getOrDefault(false)
-    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1627,7 +1702,7 @@ private fun SettingsTab(
         item(key = "awg_card") {
             SettingsCard(title = "Туннель Cloudflare WARP (AmneziaWG 1.5)") {
                 Text(
-                    text = "MTU 1280, IPv6 внутри WARP, 20 узлов с авто-подбором самого быстрого и резервный План Б (HTTP/2)",
+                    text = "mipstack + BBR, 24 проверенных узла, экономия заряда во сне и резервный HTTP/2",
                     color = PryColors.TextMuted,
                     fontSize = 12.sp,
                     lineHeight = 16.sp,
@@ -1683,29 +1758,21 @@ private fun SettingsTab(
                         )
                         Text(
                             text = if (isBatteryUnrestricted) {
-                                "Система не отключает PryWarp при выключенном экране"
+                                "Ограничение Doze снято · в простое без экрана ядро спит и не расходует заряд"
                             } else {
-                                "Отключите ограничение батареи для PryWarp, чтобы Android не останавливал туннель в фоне"
+                                "Включите «Нет ограничений» в контроле активности, чтобы Android не останавливал туннель во сне"
                             },
                             color = PryColors.TextMuted,
                             fontSize = 11.5.sp,
                             lineHeight = 15.sp,
                         )
                     }
-                    if (!isBatteryUnrestricted) {
-                        CompactOutlineButton(
-                            text = "Настроить",
-                            onClick = {
-                                runCatching {
-                                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                        data = Uri.fromParts("package", context.packageName, null)
-                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    }
-                                    context.startActivity(intent)
-                                }
-                            },
-                        )
-                    }
+                    CompactOutlineButton(
+                        text = if (isBatteryUnrestricted) "Проверить" else "Настроить",
+                        onClick = {
+                            if (isBatteryUnrestricted) onOpenAppBatterySettings() else onRequestBatteryUnrestricted()
+                        },
+                    )
                 }
 
                 OutlinedButton(

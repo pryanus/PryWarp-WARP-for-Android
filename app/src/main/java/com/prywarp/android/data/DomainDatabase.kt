@@ -279,9 +279,6 @@ class DomainDatabase(context: Context) {
             RecommendedService("Canva", "canva.com"),
             RecommendedService("Midjourney", "midjourney.com"),
             RecommendedService("Perplexity", "perplexity.ai"),
-            RecommendedService("Telegram", "telegram.org"),
-            RecommendedService("YouTube", "youtube.com"),
-            RecommendedService("Discord", "discord.com"),
         )
 
         val QUICK_SUGGESTIONS = RECOMMENDED_SERVICES.map { it.domain }

@@ -89,19 +89,17 @@ class PryWarpUnitTest {
         assertTrue(defaults.autoUpdateCheck)
         assertEquals(AwgProfile.AUTO, defaults.awgProfile)
 
-        // Exact requested order of recommended services:
-        // First 4 visible immediately: ChatGPT, Twitch, Spotify, Gemini; then 9 more neutral services;
-        // Telegram, YouTube, Discord pushed far to the right (off the initial viewport).
+        // Clean recommended list (no YouTube / Telegram / Discord — user can add any domain manually):
         val recs = DomainDatabase.RECOMMENDED_SERVICES.map { it.domain }
-        assertTrue(recs.size >= 16)
+        assertEquals(13, recs.size)
         assertEquals("chatgpt.com", recs[0])
         assertEquals("twitch.tv", recs[1])
         assertEquals("spotify.com", recs[2])
         assertEquals("gemini.google.com", recs[3])
         assertEquals("claude.ai", recs[4])
-        assertTrue(recs.indexOf("telegram.org") >= 13)
-        assertTrue(recs.indexOf("youtube.com") >= 13)
-        assertTrue(recs.indexOf("discord.com") >= 13)
+        assertFalse(recs.contains("telegram.org"))
+        assertFalse(recs.contains("youtube.com"))
+        assertFalse(recs.contains("discord.com"))
 
         assertTrue(DomainDatabase.DISCORD_DOMAINS.contains("discord.com"))
         assertTrue(DomainDatabase.SPOTIFY_DOMAINS.contains("spotify.com"))
@@ -115,11 +113,15 @@ class PryWarpUnitTest {
         // Verify quick suggestions contain no restricted social networks
         assertFalse(DomainDatabase.QUICK_SUGGESTIONS.contains("instagram.com"))
         assertFalse(DomainDatabase.QUICK_SUGGESTIONS.contains("x.com"))
-        // Curated 20-node WARP pool (12 European-first + 8 reserve cushion) & 4 AWG profiles (TURBO first) + MASQUE Plan B
-        assertEquals(20, MihomoConfigBuilder.AWG_ENDPOINTS.size)
+        // Curated 24-node WARP pool (1 active peer per session -> zero roaming conflict & minimal battery)
+        assertEquals(24, MihomoConfigBuilder.AWG_ENDPOINTS.size)
+        assertEquals(1, MihomoConfigBuilder.ACTIVE_WINDOW_SIZE)
+        assertEquals(9000, MihomoConfigBuilder.LOCAL_TUN_MTU)
         assertEquals(4, AwgProfile.rotationOrder.size)
-        assertEquals(AwgProfile.TURBO, AwgProfile.rotationOrder.first())
+        assertEquals(AwgProfile.TURBO, AwgProfile.rotationOrder[0])
+        assertEquals(AwgProfile.DNS, AwgProfile.rotationOrder[1])
         assertTrue(AwgProfile.MASQUE_H2.isMasque)
+        assertEquals(AwgProfile.DNS, AwgProfile.fromKey("quic"))
     }
 
     @Test
