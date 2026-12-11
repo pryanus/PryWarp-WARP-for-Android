@@ -3,14 +3,19 @@ package prywarpcore
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/tunnel"
 )
@@ -94,6 +99,10 @@ tun:
   congestion-controller: bbr
   file-descriptor: 42
   mtu: 9000
+  inet4-address:
+    - 198.18.0.1/30
+  inet6-address:
+    - fdfe:dcba:9876::1/126
   auto-route: false
   auto-detect-interface: false
   strict-route: false
@@ -415,17 +424,25 @@ rules:
 		t.Fatalf("expected Grade A (>=4 Mbps) on startup, got raw=%s", raw1)
 	}
 
-	// 3. Simulate phone sleep/Doze wake -> OnNetworkChanged() -> instant recovery probe!
-	tunnel.OnSuspend()
+	// 3. Simulate phone sleep/Doze wake -> OnNetworkChanged() -> MUST keep tunnel.Running & never drop DIRECT!
+	running = true
+	OnNetworkChanged()
+	if tunnel.Status() != tunnel.Running {
+		t.Fatalf("CRITICAL BUG: OnNetworkChanged() suspended tunnel! status=%s", tunnel.Status())
+	}
 	time.Sleep(350 * time.Millisecond)
 	raw2 := ProbeWarpQualityJson(6000, 262144)
 	var p2 map[string]any
 	_ = json.Unmarshal([]byte(raw2), &p2)
-	t.Logf("POST-WAKE RECOVERY PROBE: grade=%v colo=%v node=%v ytMs=%v speed=%v Mbps",
-		p2["grade"], p2["colo"], p2["node"], p2["latency"], p2["speedMbps"])
+	t.Logf("POST-WAKE RECOVERY PROBE: grade=%v colo=%v node=%v ytMs=%v speed=%v Mbps tunnelRunning=%v",
+		p2["grade"], p2["colo"], p2["node"], p2["latency"], p2["speedMbps"], p2["tunnelRunning"])
 	if g, _ := p2["grade"].(float64); g < 2 {
 		t.Fatalf("post-wake recovery failed: %s", raw2)
 	}
+	if tr, _ := p2["tunnelRunning"].(bool); !tr {
+		t.Fatalf("tunnelRunning must be true after wake: %s", raw2)
+	}
+	running = false
 
 	// 4. Simulate ahead-of-time video buffering (3 consecutive 3MB chunks = 9MB) after wake
 	wp := tunnel.Proxies()["WARP"]
@@ -459,5 +476,284 @@ rules:
 	t.Logf("POST-WAKE 9MB VIDEO BUFFERING: %.2f Mbps (bytes=%d in %.2fs)", mbps, totalBytes, dur)
 	if mbps < 15.0 {
 		t.Fatalf("video buffering too slow: %.2f Mbps", mbps)
+	}
+}
+
+// tunnelHTTPSFetch exercises the REAL Mihomo tunnel.Tunnel.HandleTCPConn pipeline (including isHandle(),
+// rule matching DIRECT vs WARP, and DNS resolution) via an in-memory net.Pipe, identical to Android TUN!
+func tunnelHTTPSFetch(host, path string, timeout time.Duration) (status int, body string, elapsedMs int64, err error) {
+	started := time.Now()
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	_ = clientConn.SetDeadline(time.Now().Add(timeout))
+
+	md := &C.Metadata{
+		NetWork: C.TCP,
+		Type:    C.TUN,
+		Host:    host,
+		DstPort: 443,
+	}
+	go tunnel.Tunnel.HandleTCPConn(serverConn, md)
+
+	tlsConn := tls.Client(clientConn, &tls.Config{
+		ServerName:       host,
+		MinVersion:       tls.VersionTLS12,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err = tlsConn.HandshakeContext(ctx); err != nil {
+		return 0, "", time.Since(started).Milliseconds(), fmt.Errorf("tls handshake %s: %w", host, err)
+	}
+	defer tlsConn.Close()
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+path, nil)
+	req.Header.Set("User-Agent", "PryWarp-Audit/1.0")
+	req.Header.Set("Connection", "close")
+	if err = req.Write(tlsConn); err != nil {
+		return 0, "", time.Since(started).Milliseconds(), fmt.Errorf("write %s: %w", host, err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), req)
+	if err != nil {
+		return 0, "", time.Since(started).Milliseconds(), fmt.Errorf("read %s: %w", host, err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	return resp.StatusCode, string(b), time.Since(started).Milliseconds(), nil
+}
+
+func TestFullAuditDirectVkGithubWarpLeaksAndMemory(t *testing.T) {
+	rawReg := RegisterWarpAccountJson()
+	var acc struct {
+		OK            bool   `json:"ok"`
+		PrivateKey    string `json:"privateKey"`
+		PeerPublicKey string `json:"peerPublicKey"`
+		IP4           string `json:"ip4"`
+		IP6           string `json:"ip6"`
+		Reserved      []int  `json:"reserved"`
+	}
+	if err := json.Unmarshal([]byte(rawReg), &acc); err != nil || !acc.OK {
+		t.Fatalf("warp reg failed")
+	}
+	time.Sleep(1800 * time.Millisecond)
+
+	buildAuditYaml := func(routeAll bool) string {
+		rules := `rules:
+  - DOMAIN-SUFFIX,local,DIRECT
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,188.114.96.0/22,DIRECT,no-resolve
+  - DOMAIN-SUFFIX,cloudflare.com,WARP
+  - DOMAIN-SUFFIX,youtube.com,WARP
+  - DOMAIN-SUFFIX,ytimg.com,WARP
+  - MATCH,DIRECT
+`
+		if routeAll {
+			rules = `rules:
+  - DOMAIN-SUFFIX,local,DIRECT
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,188.114.96.0/22,DIRECT,no-resolve
+  - MATCH,WARP
+`
+		}
+		return fmt.Sprintf(`mixed-port: 0
+allow-lan: false
+mode: rule
+log-level: error
+ipv6: true
+tcp-concurrent: true
+keep-alive-interval: 30
+keep-alive-idle: 120
+
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "+.lan"
+    - "+.vk.com"
+    - "+.userapi.com"
+    - "+.ya.ru"
+  default-nameserver:
+    - 77.88.8.8
+    - 77.88.8.1
+    - 8.8.8.8
+  proxy-server-nameserver:
+    - 77.88.8.8
+    - 77.88.8.1
+    - 8.8.8.8
+  nameserver:
+    - 77.88.8.8
+    - 77.88.8.1
+    - https://common.dot.dns.yandex.net/dns-query
+    - 8.8.8.8
+
+proxies:
+  - name: "WARP-188.114.97.45:878"
+    type: wireguard
+    server: 188.114.97.45
+    port: 878
+    ip: %s
+    ipv6: %s
+    ip-version: ipv6-prefer
+    private-key: "%s"
+    public-key: "%s"
+    reserved: [%d, %d, %d]
+    udp: true
+    mtu: 1280
+    persistent-keepalive: 0
+    remote-dns-resolve: true
+    dns: [1.1.1.1, 1.0.0.1]
+    ip-stack:
+      mode: mips
+      congestion-controller: bbr
+    amnezia-wg-option:
+      jc: 5
+      jmin: 50
+      jmax: 320
+      s1: 0
+      s2: 0
+      h1: 1
+      h2: 2
+      h3: 3
+      h4: 4
+      i1: "<r 96>"
+      i2: "<r 48>"
+
+proxy-groups:
+  - name: WARP
+    type: select
+    proxies:
+      - "WARP-188.114.97.45:878"
+
+%s`, acc.IP4, acc.IP6, acc.PrivateKey, acc.PeerPublicKey, acc.Reserved[0], acc.Reserved[1], acc.Reserved[2], rules)
+	}
+
+	// === PHASE 1: Selected-sites mode (VK + GitHub DIRECT, Cloudflare + YouTube WARP) ===
+	cfg, err := executor.ParseWithBytes([]byte(buildAuditYaml(false)))
+	if err != nil {
+		t.Fatalf("parse selected yaml: %v", err)
+	}
+	executor.ApplyConfig(cfg, true)
+	tunnel.OnRunning()
+	running = true
+	defer func() {
+		running = false
+		executor.Shutdown()
+		tunnel.OnSuspend()
+	}()
+
+	// Verify BEFORE and AFTER 5 repeated OnNetworkChanged() handovers!
+	for round := 0; round < 5; round++ {
+		if round > 0 {
+			OnNetworkChanged()
+		}
+		if tunnel.Status() != tunnel.Running {
+			t.Fatalf("round %d: tunnel status became %s!", round, tunnel.Status())
+		}
+
+		var wg sync.WaitGroup
+		errs := make(chan error, 4)
+
+		// 1. VK via DIRECT through real HandleTCPConn(C.TUN)
+		wg.Add(1)
+		go func(r int) {
+			defer wg.Done()
+			code, _, ms, e := tunnelHTTPSFetch("vk.com", "/", 8*time.Second)
+			if e != nil || code < 200 || code >= 400 {
+				errs <- fmt.Errorf("round %d VK DIRECT failed: code=%d ms=%d err=%v", r, code, ms, e)
+				return
+			}
+			t.Logf("  [round %d] VK DIRECT OK: HTTP %d (%dms)", r, code, ms)
+		}(round)
+
+		// 2. GitHub via DIRECT through real HandleTCPConn(C.TUN)
+		wg.Add(1)
+		go func(r int) {
+			defer wg.Done()
+			code, _, ms, e := tunnelHTTPSFetch("github.com", "/", 8*time.Second)
+			if e != nil || code < 200 || code >= 400 {
+				errs <- fmt.Errorf("round %d GitHub DIRECT failed: code=%d ms=%d err=%v", r, code, ms, e)
+				return
+			}
+			t.Logf("  [round %d] GitHub DIRECT OK: HTTP %d (%dms)", r, code, ms)
+		}(round)
+
+		// 3. Cloudflare trace via WARP through real HandleTCPConn(C.TUN) -> MUST show warp=on (ZERO LEAK!)
+		wg.Add(1)
+		go func(r int) {
+			defer wg.Done()
+			code, body, ms, e := tunnelHTTPSFetch("www.cloudflare.com", "/cdn-cgi/trace", 8*time.Second)
+			if e != nil || code != 200 || !strings.Contains(body, "warp=on") {
+				errs <- fmt.Errorf("round %d WARP LEAK DETECTED: code=%d ms=%d err=%v body=%q", r, code, ms, e, body)
+				return
+			}
+			colo := ""
+			for _, ln := range strings.Split(body, "\n") {
+				if strings.HasPrefix(ln, "colo=") {
+					colo = strings.TrimPrefix(ln, "colo=")
+				}
+			}
+			t.Logf("  [round %d] WARP ZERO-LEAK OK: warp=on colo=%s (%dms)", r, colo, ms)
+		}(round)
+
+		// 4. YouTube via WARP through real HandleTCPConn(C.TUN)
+		wg.Add(1)
+		go func(r int) {
+			defer wg.Done()
+			code, _, ms, e := tunnelHTTPSFetch("www.youtube.com", "/generate_204", 8*time.Second)
+			if e != nil || (code != 204 && (code < 200 || code >= 400)) {
+				errs <- fmt.Errorf("round %d YouTube WARP failed: code=%d ms=%d err=%v", r, code, ms, e)
+				return
+			}
+			t.Logf("  [round %d] YouTube WARP OK: HTTP %d (%dms)", r, code, ms)
+		}(round)
+
+		wg.Wait()
+		close(errs)
+		for e := range errs {
+			t.Fatal(e)
+		}
+	}
+
+	// === PHASE 2: Route-ALL mode -> verify ZERO leaks (GitHub & Cloudflare both via WARP) ===
+	cfgAll, err := executor.ParseWithBytes([]byte(buildAuditYaml(true)))
+	if err != nil {
+		t.Fatalf("parse all-sites yaml: %v", err)
+	}
+	executor.ApplyConfig(cfgAll, true)
+	tunnel.OnRunning()
+	codeCf, bodyCf, msCf, errCf := tunnelHTTPSFetch("www.cloudflare.com", "/cdn-cgi/trace", 8*time.Second)
+	if errCf != nil || codeCf != 200 || !strings.Contains(bodyCf, "warp=on") {
+		t.Fatalf("ALL-MODE WARP LEAK: code=%d err=%v body=%q", codeCf, errCf, bodyCf)
+	}
+	codeGh, _, msGh, errGh := tunnelHTTPSFetch("github.com", "/", 8*time.Second)
+	if errGh != nil || codeGh < 200 || codeGh >= 400 {
+		t.Fatalf("ALL-MODE GitHub via WARP failed: code=%d err=%v", codeGh, errGh)
+	}
+	t.Logf("ALL-SITES MODE ZERO-LEAK OK: cf(warp=on, %dms) + github(HTTP %d, %dms)", msCf, codeGh, msGh)
+
+	// === PHASE 3: Memory & Goroutine leak audit across 3 hot restarts ===
+	runtime.GC()
+	var mBefore, mAfter runtime.MemStats
+	runtime.ReadMemStats(&mBefore)
+	gBefore := runtime.NumGoroutine()
+	for i := 0; i < 3; i++ {
+		c, _ := executor.ParseWithBytes([]byte(buildAuditYaml(false)))
+		executor.ApplyConfig(c, true)
+		tunnel.OnRunning()
+		OnNetworkChanged()
+		_, _, _, _ = tunnelHTTPSFetch("vk.com", "/", 6*time.Second)
+		_, _, _, _ = tunnelHTTPSFetch("github.com", "/", 6*time.Second)
+	}
+	runtime.GC()
+	time.Sleep(300 * time.Millisecond)
+	runtime.ReadMemStats(&mAfter)
+	gAfter := runtime.NumGoroutine()
+	t.Logf("MEMORY & GOROUTINE AUDIT: goroutines %d -> %d | heap %.1f MB -> %.1f MB",
+		gBefore, gAfter, float64(mBefore.HeapAlloc)/1048576.0, float64(mAfter.HeapAlloc)/1048576.0)
+	if gAfter > gBefore+80 {
+		t.Fatalf("possible goroutine leak: %d -> %d", gBefore, gAfter)
 	}
 }

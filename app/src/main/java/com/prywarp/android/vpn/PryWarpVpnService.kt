@@ -317,6 +317,7 @@ class PryWarpVpnService : VpnService() {
             .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                val prevDns = lastPhysicalDns
                 val freshDns = extractIpv4Dns(network)
                 if (freshDns.isNotEmpty()) {
                     lastPhysicalDns = freshDns
@@ -327,16 +328,21 @@ class PryWarpVpnService : VpnService() {
                 if (prev == -1L || prev == handle) return
                 if (!Prywarpcore.isRunning() || stopRequested) return
 
+                val dnsChanged = freshDns.isNotEmpty() && freshDns != prevDns
                 repo.appendLog("Смена сети (Wi-Fi / мобильная) — обновляем маршрут WARP...")
                 runCatching { Prywarpcore.onNetworkChanged() }
                 netRecoveryJob?.cancel()
                 netRecoveryJob = scope.launch {
-                    delay(1_400)
+                    delay(1_200)
                     if (!Prywarpcore.isRunning() || stopRequested) return@launch
                     val trace = probeWarpQuality(timeoutMs = 5_000L, speedBytes = 0)
                     if (trace == null || trace.grade == 0) {
                         repo.appendLog("После смены сети узел не ответил — переподключаем WARP...")
-                        endpointOffset.addAndGet(2)
+                        endpointOffset.addAndGet(1)
+                        launchStartTunnel(rotateProfile = false, silentBackground = true)
+                    } else if (dnsChanged) {
+                        // Refresh Mihomo config with new physical network's DNS (make-before-break, zero leak)
+                        repo.appendLog("Обновляем системный DNS под новую сеть...")
                         launchStartTunnel(rotateProfile = false, silentBackground = true)
                     } else {
                         repo.updateRuntime {
@@ -405,10 +411,13 @@ class PryWarpVpnService : VpnService() {
         profile: AwgProfile,
         offset: Int,
     ) {
-        stopTunnelInternal()
         synchronized(uidPackageCache) { uidPackageCache.clear() }
         val systemDns = discoverSystemDnsServers()
-        val pfd = establishTun(MihomoConfigBuilder.LOCAL_TUN_MTU, false, settings.appModes)
+        // Zero-leak Make-Before-Break VPN handover:
+        // Establish the new TUN atomically BEFORE stopping the previous Mihomo core so there is
+        // never a gap without VPN protection during node rotation or profile switching.
+        // Capture IPv6 (::/0) on TUN to prevent IPv6 leaks on dual-stack Wi-Fi / LTE carriers.
+        val pfd = establishTun(MihomoConfigBuilder.LOCAL_TUN_MTU, true, settings.appModes)
             ?: throw IllegalStateException("Android не выдал VPN-интерфейс (проверьте разрешение VPN)")
 
         // Transfer sole FD ownership to mihomo sing-tun so Android fdsan never double-closes
@@ -429,7 +438,14 @@ class PryWarpVpnService : VpnService() {
         )
 
         val homeDir = File(filesDir, "mihomo").apply { mkdirs() }.absolutePath
-        Prywarpcore.start(homeDir, yaml, createPlatformBridge())
+        try {
+            Prywarpcore.start(homeDir, yaml, createPlatformBridge())
+        } catch (t: Throwable) {
+            // Avoid leaking rawFd if Mihomo failed before taking ownership of it
+            runCatching { ParcelFileDescriptor.adoptFd(rawFd).close() }
+            tunOwnedByCore = false
+            throw t
+        }
     }
 
     private fun launchStartTunnel(
@@ -839,6 +855,7 @@ class PryWarpVpnService : VpnService() {
             try {
                 builder.addAddress("fdfe:dcba:9876::1", 126)
                 builder.addRoute("::", 0)
+                builder.addDnsServer("fdfe:dcba:9876::2")
             } catch (_: Throwable) {
             }
         }
