@@ -105,14 +105,13 @@ object MihomoConfigBuilder {
             }
             .distinct()
             .take(3)
-        val bootstrapDns = (cleanSystemDns + listOf("77.88.8.8", "77.88.8.1", "1.1.1.1", "8.8.8.8")).distinct()
+        val bootstrapDns = (cleanSystemDns + listOf("77.88.8.8", "77.88.8.1", "8.8.8.8")).distinct()
         val directNameservers = (
             cleanSystemDns +
                 listOf(
                     "77.88.8.8",
                     "77.88.8.1",
                     "https://common.dot.dns.yandex.net/dns-query",
-                    "1.1.1.1",
                     "8.8.8.8",
                 )
             ).distinct()
@@ -178,14 +177,18 @@ object MihomoConfigBuilder {
         sb.appendLine("      ports: [443, 8443]")
         sb.appendLine()
 
-        // Native Android VpnService TUN FD: mipstack + BBR + local MTU 9000
-        // (7x fewer TUN syscalls, much lower CPU/battery than gVisor, faster video buffer fill)
+        // Native Android VpnService TUN FD: mipstack + BBR + local MTU 9000 + IPv4/IPv6 capture
+        // (7x fewer TUN syscalls, much lower CPU/battery than gVisor, zero IPv6 leaks)
         sb.appendLine("tun:")
         sb.appendLine("  enable: true")
         sb.appendLine("  stack: mips")
         sb.appendLine("  congestion-controller: bbr")
         sb.appendLine("  file-descriptor: $tunFd")
         sb.appendLine("  mtu: $LOCAL_TUN_MTU")
+        sb.appendLine("  inet4-address:")
+        sb.appendLine("    - 198.18.0.1/30")
+        sb.appendLine("  inet6-address:")
+        sb.appendLine("    - fdfe:dcba:9876::1/126")
         sb.appendLine("  auto-route: false")
         sb.appendLine("  auto-detect-interface: false")
         sb.appendLine("  strict-route: false")

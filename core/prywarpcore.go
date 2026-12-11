@@ -21,7 +21,9 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/process"
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/listener"
@@ -106,16 +108,21 @@ func Start(homeDir string, configYaml string, bridge PlatformBridge) error {
 	mu.Lock()
 	defer mu.Unlock()
 
-	debug.SetMemoryLimit(64 * 1024 * 1024)
-	debug.SetGCPercent(50)
+	debug.SetMemoryLimit(128 * 1024 * 1024)
+	debug.SetGCPercent(75)
 
 	if err := os.MkdirAll(homeDir, 0o700); err != nil {
 		return fmt.Errorf("mkdir homeDir: %w", err)
 	}
 
+	CancelProbe()
+
 	if running {
+		statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
+			_ = c.Close()
+			return true
+		})
 		listener.Cleanup()
-		tunnel.OnSuspend()
 		running = false
 	}
 
@@ -179,12 +186,14 @@ func Start(homeDir string, configYaml string, bridge PlatformBridge) error {
 	}
 
 	executor.ApplyConfig(cfg, true)
+	tunnel.OnRunning()
 	running = true
 	return nil
 }
 
 // Stop cleanly shuts down listeners (including TUN FD) and closes active connections.
 func Stop() {
+	CancelProbe()
 	mu.Lock()
 	defer mu.Unlock()
 	if !running {
@@ -207,7 +216,8 @@ func IsRunning() bool {
 	return running
 }
 
-// OnNetworkChanged flushes stale sockets on underlying Android Wi-Fi <-> LTE handovers.
+// OnNetworkChanged cleanly refreshes OS interface cache & DNS connections on Android Wi-Fi <-> LTE
+// handovers and screen wake WITHOUT suspending the tunnel (tunnel.OnSuspend() drops all TUN traffic!).
 func OnNetworkChanged() {
 	mu.Lock()
 	isRun := running
@@ -215,7 +225,10 @@ func OnNetworkChanged() {
 	if !isRun {
 		return
 	}
-	tunnel.OnSuspend()
+	iface.FlushCache()
+	resolver.ResetConnection()
+	resolver.ClearCache()
+	tunnel.OnRunning()
 }
 
 // CancelProbe immediately interrupts any running ProbeWarpTraceJson call so Stop/Cancel never blocks.
@@ -306,6 +319,10 @@ func ProbeWarpTraceJson(timeoutMs int) string {
 func ProbeWarpQualityJson(timeoutMs int, speedBytes int) string {
 	if timeoutMs < 2000 {
 		timeoutMs = 5500
+	}
+	// Self-heal guard: ensure tunnel dispatcher is ALWAYS in Running state (never silently Suspended)
+	if tunnel.Status() != tunnel.Running {
+		tunnel.OnRunning()
 	}
 	proxies := tunnel.Proxies()
 	warpProxy, ok := proxies["WARP"]
@@ -538,19 +555,20 @@ func ProbeWarpQualityJson(timeoutMs int, speedBytes int) string {
 	}
 
 	out, _ := json.Marshal(map[string]any{
-		"ok":        grade > 0,
-		"grade":     grade,
-		"colo":      colo,
-		"ip":        kv["ip"],
-		"warp":      kv["warp"],
-		"latency":   finalMs,
-		"ytMs":      ytMs,
-		"ytOk":      ytOk,
-		"ytMediaOk": ytMediaOk,
-		"tgOk":      tgOk,
-		"speedMbps": float64(int(speedMbps*10+0.5)) / 10.0,
-		"node":      nodeName,
-		"error":     firstErr,
+		"ok":            grade > 0,
+		"grade":         grade,
+		"colo":          colo,
+		"ip":            kv["ip"],
+		"warp":          kv["warp"],
+		"latency":       finalMs,
+		"ytMs":          ytMs,
+		"ytOk":          ytOk,
+		"ytMediaOk":     ytMediaOk,
+		"tgOk":          tgOk,
+		"speedMbps":     float64(int(speedMbps*10+0.5)) / 10.0,
+		"node":          nodeName,
+		"tunnelRunning": tunnel.Status() == tunnel.Running,
+		"error":         firstErr,
 	})
 	return string(out)
 }
