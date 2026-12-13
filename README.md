@@ -1,92 +1,28 @@
-# PryWarp — WARP for Android (WARP для Android)
+# PryWarp Android
 
-**Выборочная маршрутизация сайтов и приложений на Android без root.** Направляет выбранные домены и приложения через локальный **Cloudflare WARP** в `user-space` на базе сетевого ядра **`mihomo` (AWG 1.5)** — без ручной настройки конфигов, сторонних серверов и влияния на пинг в играх или работу локальных приложений.
+Personal Android application for local per-domain and per-app network routing (`VpnService`, user-space `mihomo` core).
 
-Например, при лагах или буферизации **Twitch** (стримы 1080p60, клипы, записи VOD), **Spotify**, **ChatGPT**, **Gemini** или других медленно грузящихся сервисов их можно добавить в список в один тап — и они будут стабильно работать. Остальной трафик смартфона продолжает идти напрямую.
+## Releases
 
-> Есть также десктопная версия для браузера на Windows: **[PryWarp — WARP for Browser](https://github.com/pryanus/PryWarp-WARP-for-Browser)** (формат экспорта/импорта JSON полностью совместим между ПК и Android).
+Download the latest build from [Releases](https://github.com/pryanus/PryWarp-WARP-for-Android/releases/latest):
 
----
+- `*-arm64.apk` — 64-bit Android devices (`arm64-v8a`, Android 8.0+)
+- `*-universal.apk` — universal build (`arm64-v8a` + `armeabi-v7a`)
 
-## Основные возможности
+## Build from source
 
-- **Чистый список по умолчанию:** приложение не включает никакие сайты заранее — вы сами выбираете нужные сервисы из «Рекомендованных» (ChatGPT, Twitch, Spotify, Gemini, Claude, SoundCloud, Notion, Figma, DeepL и др.) или добавляете любой домен вручную.
-- **Любые сайты и автоматические CDN:** при добавлении одного корневого домена все поддомены и медиа-CDN подтягиваются автоматически (офлайн-база на 274 сервиса, включая 27+ точных узлов Twitch VOD и аудио-CDN Spotify + кнопка сканера `CDN` для редких сайтов).
-- **Маршрутизация по приложениям:** выберите любое установленное приложение с телефона — направить через локальный туннель (с автоматическим подключением его API-доменов) или полностью исключить из маршрутизации (например, банки, локальные сервисы и онлайн-игры).
-- **Переключение режимов в 1 тап:** «Только избранные сайты» ↔ «Все сайты через WARP» на главном экране, из шторки уведомлений и через плитку быстрых настроек (Quick Settings).
-- **Автоматическая стабильность и бережный расход батареи:** 4 высокоскоростных UDP-профиля (`turbo`, `dns`, `hybrid`, `bigjunk`) на стеке **`mipstack + BBR`**, пул из 24 проверенных узлов Cloudflare WARP и резервный канал **MASQUE HTTP/2 (TCP/443)**; проверка реальной скорости и карантин медленных узлов, один активный туннель без фонового опроса во сне (минимальный расход заряда) и быстрое авто-восстановление при пробуждении или смене `Wi-Fi ↔ 4G/LTE`.
-- **Обновления с GitHub:** встроенная автопроверка новых версий через GitHub Releases (с подбором подходящего APK под архитектуру устройства).
-
----
-
-## Скачать и установить
-
-> **[Скачать актуальный APK (Releases → Latest)](https://github.com/pryanus/PryWarp-WARP-for-Android/releases/latest)** — сборка и ручная регистрация аккаунтов не требуются.
-
-| Сборка | Для каких устройств | Размер |
-| --- | --- | --- |
-| **`*-arm64.apk`** | Большинство современных смартфонов Android (`arm64-v8a`, Android 8.0+) | ~29 МБ |
-| **`*-universal.apk`** | Универсальная сборка (`arm64-v8a` + 32-bit `armeabi-v7a`) | ~53 МБ |
-
-1. Скачайте **`arm64`** APK со страницы последнего релиза (если на старом 32-битном устройстве система напишет «Приложение не установлено», используйте `universal`).
-2. Установите APK и нажмите **«Включить»** — приложение само сгенерирует локальный клиентский ключ и поднимет туннель.
-3. Выберите нужные сервисы из «Рекомендованных» (например, **Spotify**, **Twitch**, **ChatGPT**, **Gemini**) или введите домен вручную.
-
-> **Работа в фоне 24/7:** чтобы система энергосбережения Android не останавливала фоновый сервис при выключенном экране, откройте в **Настройках PryWarp → Фоновая работа 24/7 → Настроить** и снимите ограничение батареи для приложения.
-
----
-
-## Как это работает (под капотом)
-
-### 1. Сетевое ядро (`MetaCubeX/mihomo`, AWG 1.5)
-- В приложение встроено нативное Go-ядро на базе **[MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)** (`MIT License`), собранное через `gomobile` с Android-флагами `with_gvisor,cmfa` (работает полностью в `user-space` без root).
-- При первом запуске приложение само генерирует пару ключей `X25519` локально на устройстве (приватный ключ никогда не покидает телефон) и регистрирует клиентское устройство через официальный API Cloudflare (`api.devices.cloudflare.com`, резервные Anycast-узлы и динамический DNS).
-- Используются 4 сменных UDP-профиля и пул из **24 проверенных узлов** на стеке **`mipstack + BBR`** (один чистый активный туннель в сессии — без конфликтов роаминга и без фонового опроса при выключенном экране), с проверкой фактической пропускной способности и резервным транспортом **MASQUE HTTP/2 (TCP/443)** при недоступности UDP. Медленные и сбойные узлы автоматически отправляются во временный карантин.
-
-### 2. Раздельная маршрутизация без root (Split Tunneling)
-- Стандартный системный интерфейс Android (`VpnService`) передаёт локальный TUN-дескриптор напрямую в `gVisor`-стек ядра `mihomo`.
-- **`FakeIP` + `SNI Sniffer` (TLS / HTTP / QUIC):** маршрутизация работает точно по доменам, даже если приложение использует DoH или собственный DNS.
-- **Маршрутизация по приложениям (`PROCESS-NAME` + `addDisallowedApplication`):** выбранные приложения идут через туннель вместе с их API-доменами, а исключённые приложения полностью работают напрямую на уровне ОС (без влияния на локальные сервисы и онлайн-игры).
-- **Устойчивость в фоне:** сервис помечен `stopWithTask="false"`, отслеживает переключения сети (`Wi-Fi ↔ 4G/LTE`) через `ConnectivityManager.NetworkCallback`, держит `persistent-keepalive: 20` и автоматически восстанавливает маршрут при смене сети.
-
-### 3. Приватность и минимальные разрешения
-- Никаких сторонних серверов, аккаунтов, аналитики или телеметрии (подробности в [PRIVACY.md](PRIVACY.md)).
-- Минимальные права в `AndroidManifest.xml`: без `QUERY_ALL_PACKAGES`, без доступа к хранилищу, контактам, камере и геолокации.
-
----
-
-## Сборка из исходников (для разработчиков)
-
-Требования: **Go 1.24+**, `gomobile`, **JDK 17**, **Android SDK 35**, **Android NDK 27**, **Gradle 8.11+**.
+Requirements: Go 1.24+, `gomobile`, JDK 17, Android SDK 35, Android NDK 27, Gradle 8.11+.
 
 ```bash
-git clone https://github.com/pryanus/PryWarp-WARP-for-Android.git
-cd PryWarp-WARP-for-Android
-
-# 1. Собрать Go-ядро (mihomo + gVisor + Android cmfa)
 cd core
-go test -v ./...
+go test ./...
 gomobile bind -target="android/arm64,android/arm" -androidapi 26 -tags "with_gvisor,cmfa" -ldflags "-s -w" -o ../app/libs/prywarpcore.aar .
 
-# 2. Прогнать Android-тесты, lint и собрать APK
 cd ..
 gradle testDebugUnitTest lintRelease assembleRelease
 ```
 
----
+## Privacy & Credits
 
-## Благодарности и использованные компоненты
-
-- **[MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)** (`MIT`) — сетевое ядро user-space, поддержка `AWG 1.5`, `FakeIP`, `SNI Sniffer`, `url-test` и Android `cmfa` TUN.
-- **[google/gvisor](https://github.com/google/gvisor)** (в составе `mihomo`) — user-space TCP/IP стек для работы локальной маршрутизации без root.
-- **[golang.org/x/mobile (`gomobile`)](https://pkg.go.dev/golang.org/x/mobile)** (`BSD-3-Clause`) — компиляция Go-ядра в Android AAR (`arm64-v8a` и `armeabi-v7a`).
-- **[Android Jetpack Compose & Material 3](https://developer.android.com/compose)** (`Apache-2.0`) — нативный интерфейс приложения.
-- **[PryWarp — WARP for Browser](https://github.com/pryanus/PryWarp-WARP-for-Browser)** (`MIT`) — офлайн-база доменов/CDN (274 сервиса, включая узлы Twitch VOD и Spotify), архитектура ротации узлов и совместимый формат JSON-правил.
-
----
-
-## Популярные сценарии и теги поиска
-
-- **WARP для Android:** варп для андроид, WARP for Android, PryWarp Android, Cloudflare WARP для Android без root, mihomo Android, локальная маршрутизация WARP на телефон, точечная маршрутизация доменов на Android.
-- **Twitch, Spotify и AI без лагов на Android:** лагает Твич на телефоне, тормозит Twitch на Android, буферизация стримов Twitch 1080p60, фикс лагов Твича, Twitch lag fix Android, Spotify на Android без лагов, ChatGPT на Android, Gemini на Android, Claude, SoundCloud, Notion, Figma, DeepL.
-- **Раздельная маршрутизация (split tunneling):** раздельное туннелирование на Android, split tunneling Android, выборочный прокси по доменам и приложениям, ускорение загрузки сайтов на телефоне, без влияния на пинг в играх и локальные сервисы, без root.
+- Local-only operation; no analytics or telemetry (see [PRIVACY.md](PRIVACY.md)).
+- Built with [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo), [google/gvisor](https://github.com/google/gvisor), `gomobile`, and Jetpack Compose.
