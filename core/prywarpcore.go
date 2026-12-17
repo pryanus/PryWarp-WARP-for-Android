@@ -430,6 +430,7 @@ func ProbeProxyYamlJson(proxyYaml string, timeoutMs int, speedBytes int) string 
 	if timeoutMs < 1500 {
 		timeoutMs = 5500
 	}
+	initPlatformDNS()
 	cfg, err := executor.ParseWithBytes([]byte(proxyYaml))
 	if err != nil {
 		out, _ := json.Marshal(map[string]any{
@@ -712,14 +713,15 @@ func probeWithProxy(ctx context.Context, warpProxy C.Proxy, speedBytes int) stri
 		finalMs = int(time.Since(started).Milliseconds())
 	}
 
-	// Separate transport liveness from individual service/speed quality:
-	// transportOk is true if Cloudflare WARP trace succeeded OR YouTube+media succeeded over WARP.
+	// Separate transport liveness (prevents watchdog false-drops) from strict Grade A YouTube quality:
+	// - transportOk: transport itself is alive (trace OR YouTube+media succeeded)
+	// - Grade A (grade=2): requires BOTH YouTube page (ytOk) AND media CDN (ytMediaOk) + trace + Telegram + non-local PoP + >=4 Mbps
 	transportOk := traceOk || (ytOk && ytMediaOk)
 	speedHealthy := speedBytes <= 0 || speedMbps >= 4.0
 
 	grade := 0
-	if transportOk && !localColo && (ytOk || ytMediaOk) && tgOk && speedHealthy {
-		grade = 2 // Grade A: full media + Telegram + non-local exit + healthy speed
+	if traceOk && ytOk && ytMediaOk && tgOk && !localColo && speedHealthy {
+		grade = 2 // Grade A: strict YouTube + media CDN + Telegram + non-local exit + healthy speed
 	} else if transportOk {
 		grade = 1 // Grade B: transport alive (local PoP, partial service, or lower speed)
 	}

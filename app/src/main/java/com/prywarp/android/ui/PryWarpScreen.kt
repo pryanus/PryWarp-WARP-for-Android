@@ -97,8 +97,10 @@ private enum class AppFilter { ALL, WARP, BYPASS }
 fun PryWarpScreen(
     repo: PryWarpRepository,
     isBatteryUnrestricted: Boolean = true,
+    batteryBannerSnoozed: Boolean = false,
     onRequestBatteryUnrestricted: () -> Unit = {},
     onOpenAppBatterySettings: () -> Unit = {},
+    onDismissBatteryBanner: () -> Unit = {},
     onToggleTunnel: () -> Unit,
     onRotateTunnel: () -> Unit,
     onReloadTunnelIfActive: () -> Unit,
@@ -127,8 +129,10 @@ fun PryWarpScreen(
         aiDnsProbes = aiDnsProbes,
         probingAiDns = probingAiDns,
         isBatteryUnrestricted = isBatteryUnrestricted,
+        batteryBannerSnoozed = batteryBannerSnoozed,
         onRequestBatteryUnrestricted = onRequestBatteryUnrestricted,
         onOpenAppBatterySettings = onOpenAppBatterySettings,
+        onDismissBatteryBanner = onDismissBatteryBanner,
         scanningDomain = scanningDomain,
         toastMessage = toastMessage,
         onToggleTunnel = onToggleTunnel,
@@ -319,8 +323,10 @@ internal fun PryWarpScreenContent(
     aiDnsProbes: List<AiDnsProbeItem> = emptyList(),
     probingAiDns: Boolean = false,
     isBatteryUnrestricted: Boolean = true,
+    batteryBannerSnoozed: Boolean = false,
     onRequestBatteryUnrestricted: () -> Unit = {},
     onOpenAppBatterySettings: () -> Unit = {},
+    onDismissBatteryBanner: () -> Unit = {},
     scanningDomain: String? = null,
     toastMessage: String = "",
     initialTab: MainTab = MainTab.SITES,
@@ -396,11 +402,14 @@ internal fun PryWarpScreenContent(
             onRotate = onRotateTunnel,
         )
 
-        // 2b. Startup Battery Restriction Check Banner (shown immediately if OS limits background work)
-        if (!isBatteryUnrestricted && !batteryBannerDismissed) {
+        // 2b. Startup Battery Restriction Check Banner (snoozable in SharedPreferences for 7-14 days)
+        if (!isBatteryUnrestricted && !batteryBannerSnoozed && !batteryBannerDismissed) {
             BatteryRestrictionBanner(
                 onFix = onRequestBatteryUnrestricted,
-                onDismiss = { batteryBannerDismissed = true },
+                onDismiss = {
+                    batteryBannerDismissed = true
+                    onDismissBatteryBanner()
+                },
             )
         }
 

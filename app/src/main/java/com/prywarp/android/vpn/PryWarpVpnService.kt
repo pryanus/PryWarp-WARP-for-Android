@@ -417,13 +417,23 @@ class PryWarpVpnService : VpnService() {
 
         if (prevHandle == -1L) return
         val handleChanged = best.handle != prevHandle
-        val dnsChanged = best.ipv4Dns.isNotEmpty() && best.ipv4Dns != prevDns
-        if (!handleChanged && !dnsChanged) return
+        val dnsSetChanged = best.ipv4Dns.isNotEmpty() && best.ipv4Dns.toSet() != prevDns.toSet()
+        if (!handleChanged && !dnsSetChanged) return
         if (!Prywarpcore.isRunning() || stopRequested || transitioning.get()) return
 
         val mySession = sessionSeq.get()
-        repo.appendLog("Смена сети ($triggerReason) — обновляем маршрут...")
+        // Always flush stale OS/DNS sockets without tearing down active TUN
         runCatching { Prywarpcore.onNetworkChanged() }
+        if (!handleChanged) {
+            // Same physical network interface (e.g. DHCP/LTE DNS order jitter):
+            // updatePlatformDns + onNetworkChanged already applied cleanly without disrupting YouTube!
+            return
+        }
+
+        val hadPrivateLanDns = prevDns.any { ip ->
+            ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")
+        }
+        repo.appendLog("Смена сети ($triggerReason) — обновляем маршрут...")
 
         netRecoveryJob?.cancel()
         netRecoveryJob = scope.launch {
@@ -432,7 +442,7 @@ class PryWarpVpnService : VpnService() {
                 return@launch
             }
             if (activeDnsOnlySession) {
-                if (dnsChanged) {
+                if (dnsSetChanged && hadPrivateLanDns) {
                     launchStartTunnel(rotateProfile = false, silentBackground = true)
                 }
                 return@launch
@@ -445,7 +455,7 @@ class PryWarpVpnService : VpnService() {
                 repo.appendLog("После смены сети узел не ответил — переподключаем WARP...")
                 endpointOffset.addAndGet(1)
                 launchStartTunnel(rotateProfile = false, silentBackground = true)
-            } else if (dnsChanged) {
+            } else if (dnsSetChanged && hadPrivateLanDns) {
                 repo.appendLog("Обновляем системный DNS под новую сеть...")
                 launchStartTunnel(rotateProfile = false, silentBackground = true)
             } else {
@@ -807,6 +817,7 @@ class PryWarpVpnService : VpnService() {
                                 dnsOnly = true,
                             )
                             startForegroundCompat(buildNotification(notifText, true))
+                            startAiDnsOnlyMonitor(mySession)
                             return@withLock
                         }
 
@@ -863,7 +874,13 @@ class PryWarpVpnService : VpnService() {
                         var bestFallbackTrace: TraceResult? = null
                         var bestFallbackPlan: CandidatePlan? = null
 
-                        // ZERO-DISRUPTION candidate probing via ProbeProxyYamlJson (NEVER touches active TUN!)
+                        // Optimal hybrid probing:
+                        // - LIVE tunnel already running -> zero-disruption background ProbeProxyYamlJson (never drops active connections!)
+                        // - COLD start (tunnel stopped) -> start & warm the real WireGuard peer directly (0 double handshakes,
+                        //   0 Cloudflare roaming penalty, instant warm YouTube BBR session!)
+                        val hadLiveTunnel = Prywarpcore.isRunning()
+                        var lastStartedPlan: CandidatePlan? = null
+
                         for ((attempt, plan) in candidates.withIndex()) {
                             if (stopRequested || !isActive || sessionSeq.get() != mySession) return@withLock
 
@@ -898,20 +915,44 @@ class PryWarpVpnService : VpnService() {
                                 repo.appendLog("Переключение на профиль ${plan.profile.key}...")
                             }
 
-                            val trace = runCatching {
-                                val probeYaml = MihomoConfigBuilder.buildCandidateProbeYaml(
-                                    account = account,
-                                    masqueAccount = cachedMasque,
-                                    profile = plan.profile,
-                                    endpointOffset = plan.offset,
-                                    quarantinedEndpoints = pruneAndGetQuarantine(),
-                                )
-                                probeCandidateYaml(
-                                    candidateYaml = probeYaml,
-                                    timeoutMs = if (plan.profile.isMasque) 6_000L else 5_500L,
-                                    speedBytes = SPEED_SAMPLE_START_BYTES,
-                                )
-                            }.getOrNull()
+                            val probeTimeout = if (plan.profile.isMasque) 6_000L else 5_500L
+                            val trace = if (hadLiveTunnel) {
+                                runCatching {
+                                    val probeYaml = MihomoConfigBuilder.buildCandidateProbeYaml(
+                                        account = account,
+                                        masqueAccount = cachedMasque,
+                                        profile = plan.profile,
+                                        endpointOffset = plan.offset,
+                                        quarantinedEndpoints = pruneAndGetQuarantine(),
+                                    )
+                                    probeCandidateYaml(
+                                        candidateYaml = probeYaml,
+                                        timeoutMs = probeTimeout,
+                                        speedBytes = SPEED_SAMPLE_START_BYTES,
+                                    )
+                                }.getOrNull()
+                            } else {
+                                runCatching {
+                                    startCoreWithValidatedConfig(
+                                        account = account,
+                                        masqueAccount = cachedMasque,
+                                        settings = settings,
+                                        profile = plan.profile,
+                                        offset = plan.offset,
+                                        resolvedAiDnsUrl = aiDnsUrl,
+                                        dnsOnlyMode = false,
+                                    )
+                                    lastStartedPlan = plan
+                                    probeWarpQuality(
+                                        timeoutMs = probeTimeout,
+                                        speedBytes = SPEED_SAMPLE_START_BYTES,
+                                    )
+                                }.onFailure { err ->
+                                    if (err.message?.contains("разрешение VPN", ignoreCase = true) == true) {
+                                        throw err
+                                    }
+                                }.getOrNull()
+                            }
 
                             if (stopRequested || !isActive || sessionSeq.get() != mySession) return@withLock
 
@@ -944,23 +985,28 @@ class PryWarpVpnService : VpnService() {
                         val connectedTrace = bestGradeATrace ?: bestFallbackTrace
 
                         // IMMORTAL AUTO-RECONNECT: if no candidate answered (transient LTE/Wi-Fi drop),
-                        // keep foreground service alive in "Ожидание сети..." and auto-retry instead of stopSelf()!
+                        // close any failed cold-start TUN so phone keeps normal connectivity, stay in "Ожидание сети..." and auto-retry!
                         if (chosenPlan == null || connectedTrace == null) {
+                            if (!hadLiveTunnel && lastStartedPlan != null) {
+                                runCatching { Prywarpcore.stop() }
+                            }
                             repo.appendLog("Узлы не ответили — ждём восстановления сети и пробуем снова...")
                             scheduleImmortalRetry(mySession, retryCount + 1)
                             return@withLock
                         }
 
-                        // Apply the SINGLE verified winning config to Android TUN (1 atomic switch, zero churn!)
-                        startCoreWithValidatedConfig(
-                            account = account,
-                            masqueAccount = cachedMasque,
-                            settings = settings,
-                            profile = chosenPlan.profile,
-                            offset = chosenPlan.offset,
-                            resolvedAiDnsUrl = aiDnsUrl,
-                            dnsOnlyMode = false,
-                        )
+                        // Apply winning config ONLY if not already live & warmed from cold-start probing!
+                        if (chosenPlan != lastStartedPlan) {
+                            startCoreWithValidatedConfig(
+                                account = account,
+                                masqueAccount = cachedMasque,
+                                settings = settings,
+                                profile = chosenPlan.profile,
+                                offset = chosenPlan.offset,
+                                resolvedAiDnsUrl = aiDnsUrl,
+                                dnsOnlyMode = false,
+                            )
+                        }
 
                         waitingForNetwork = false
                         val nowMs = System.currentTimeMillis()
@@ -1041,12 +1087,54 @@ class PryWarpVpnService : VpnService() {
         }
     }
 
+    private fun checkAndAutoSwitchAiDnsIfNeeded(mySession: Long): Boolean {
+        val settings = repo.settings.value
+        if (settings.aiDnsProvider != AiDnsProvider.AUTO) return false
+        val curUrl = repo.runtime.value.activeAiDnsUrl
+        val curName = repo.runtime.value.activeAiDnsName.ifBlank { "AI DNS" }
+
+        val raw = runCatching { Prywarpcore.probeAiDnsJson(settings.aiDnsCustomUrl, 6_500L) }.getOrNull()
+        if (raw.isNullOrBlank() || stopRequested || sessionSeq.get() != mySession) return false
+
+        val parsed = parseAiDnsProbeResults(raw)
+        if (parsed.isEmpty()) return false
+        repo.setAiDnsProbeResults(parsed)
+
+        val curItem = parsed.firstOrNull { it.url.equals(curUrl, ignoreCase = true) }
+        val best = parsed.firstOrNull { it.okCount > 0 && it.url.isNotBlank() } ?: return false
+        val curDead = curItem == null || curItem.okCount == 0
+        val muchBetter = curItem != null && curItem.okCount < 2 && best.okCount >= 2
+
+        if ((curDead || muchBetter) && !best.url.equals(curUrl, ignoreCase = true)) {
+            val bestName = AiDnsProvider.fromKey(best.id).takeIf { it != AiDnsProvider.OFF }?.title
+                ?: best.name.ifBlank { "SmartDNS" }
+            repo.appendLog("AI DNS ($curName) просел — автопереключение на $bestName (${best.latencyMs} мс)")
+            repo.saveCachedAutoAiDns(bestName, best.url)
+            launchStartTunnel(rotateProfile = false, silentBackground = true)
+            return true
+        }
+        return false
+    }
+
+    private fun startAiDnsOnlyMonitor(mySession: Long) {
+        monitorJob?.cancel()
+        monitorJob = scope.launch {
+            while (isActive && !stopRequested && sessionSeq.get() == mySession && Prywarpcore.isRunning()) {
+                delay(AI_DNS_HEALTH_INTERVAL_MS)
+                if (stopRequested || sessionSeq.get() != mySession || !Prywarpcore.isRunning()) return@launch
+                if (!isScreenInteractive()) continue
+                if (checkAndAutoSwitchAiDnsIfNeeded(mySession)) return@launch
+            }
+        }
+    }
+
     private fun startHealthMonitor(mySession: Long, activeProfile: AwgProfile) {
         monitorJob?.cancel()
         monitorJob = scope.launch {
             var failStreak = 0
             var degradedStreak = 0
             var lastSleepCheckMs = System.currentTimeMillis()
+            var lastAiDnsCheckMs = System.currentTimeMillis()
 
             while (isActive && !stopRequested && sessionSeq.get() == mySession && Prywarpcore.isRunning()) {
                 val interactive = isScreenInteractive()
@@ -1068,6 +1156,15 @@ class PryWarpVpnService : VpnService() {
                 // Every 15 min while awake, probe AWG in the background WITHOUT touching live MASQUE TUN!
                 // Only switch back to AWG if AWG actually scores Grade A.
                 val nowMs = System.currentTimeMillis()
+                // Periodic silent AI DNS auto-failover (every 10 min while awake when AI DNS = AUTO)
+                if (isScreenInteractive() &&
+                    repo.settings.value.aiDnsProvider == AiDnsProvider.AUTO &&
+                    (nowMs - lastAiDnsCheckMs) >= AI_DNS_HEALTH_INTERVAL_MS
+                ) {
+                    lastAiDnsCheckMs = nowMs
+                    if (checkAndAutoSwitchAiDnsIfNeeded(mySession)) return@launch
+                }
+
                 if (isScreenInteractive() &&
                     activeProfile.isMasque &&
                     repo.settings.value.awgProfile == AwgProfile.AUTO &&
@@ -1504,6 +1601,7 @@ class PryWarpVpnService : VpnService() {
         private const val ACTIVE_HEALTH_INTERVAL_MS = 25_000L
         private const val SLEEP_LIGHT_CHECK_MS = 15L * 60L * 1000L
         private const val MASQUE_BG_RECOVERY_INTERVAL_MS = 15L * 60L * 1000L
+        private const val AI_DNS_HEALTH_INTERVAL_MS = 10L * 60L * 1000L
         private const val SPEED_SAMPLE_START_BYTES = 524_288   // 512 KB on connect/rotate
         private const val SPEED_SAMPLE_LIGHT_BYTES = 262_144   // 256 KB on background probe
 

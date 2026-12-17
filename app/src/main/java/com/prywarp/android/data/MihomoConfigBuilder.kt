@@ -3,22 +3,21 @@ package com.prywarp.android.data
 object MihomoConfigBuilder {
 
     // Curated 24-endpoint Cloudflare WARP pool (all benchmarked live on 4K/media throughput):
-    // Top 19 are verified high-speed European-exit (ARN) endpoints across diverse subnets (162.159, 188.114, 8.39),
-    // followed by 5 multi-subnet reserve cushion endpoints for ISP route diversity.
+    // Proven fastest YouTube/ARN endpoints first (matching v1.0.4 top order), followed by multi-subnet reserve pool.
     val AWG_ENDPOINTS: List<Pair<String, Int>> = listOf(
         "162.159.192.10" to 880,
         "188.114.97.45" to 878,
-        "8.39.125.10" to 894,
         "188.114.96.1" to 500,
-        "162.159.192.8" to 500,
-        "8.39.125.4" to 854,
         "188.114.97.12" to 939,
         "188.114.96.191" to 859,
+        "8.39.125.4" to 854,
         "188.114.97.170" to 854,
         "8.39.125.1" to 500,
         "188.114.97.1" to 894,
+        "8.39.125.10" to 894,
         "8.39.125.2" to 894,
         "188.114.97.66" to 880,
+        "162.159.192.8" to 500,
         "188.114.96.2" to 854,
         "188.114.96.20" to 908,
         "188.114.96.3" to 878,

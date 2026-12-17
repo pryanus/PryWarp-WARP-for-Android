@@ -517,6 +517,16 @@ class PryWarpRepository(private val context: Context) {
         prefs.edit().putString(KEY_SETTINGS, j.toString()).apply()
     }
 
+    fun isBatteryBannerSnoozed(): Boolean {
+        val until = prefs.getLong(KEY_BATTERY_SNOOZE_UNTIL_MS, 0L)
+        return until > System.currentTimeMillis()
+    }
+
+    fun snoozeBatteryBanner(days: Int = 7) {
+        val until = System.currentTimeMillis() + days.coerceAtLeast(1) * 86_400_000L
+        prefs.edit().putLong(KEY_BATTERY_SNOOZE_UNTIL_MS, until).apply()
+    }
+
     companion object {
         private const val KEY_SETTINGS = "settings_json"
         private const val KEY_WARP_ACCOUNT = "warp_account_json"
@@ -525,5 +535,6 @@ class PryWarpRepository(private val context: Context) {
         private const val KEY_WANT_CONNECTED = "want_connected"
         private const val KEY_AUTO_AI_DNS_NAME = "auto_ai_dns_name"
         private const val KEY_AUTO_AI_DNS_URL = "auto_ai_dns_url"
+        private const val KEY_BATTERY_SNOOZE_UNTIL_MS = "battery_snooze_until_ms"
     }
 }

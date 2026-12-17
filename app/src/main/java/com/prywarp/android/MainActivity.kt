@@ -2,6 +2,7 @@ package com.prywarp.android
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -42,6 +43,8 @@ class MainActivity : ComponentActivity() {
     private val repo by lazy { PryWarpApp.instance.repository }
     private var toastText by mutableStateOf("")
     private var isBatteryUnrestricted by mutableStateOf(true)
+    private var batteryBannerSnoozed by mutableStateOf(false)
+    private var openedBatterySettings: Boolean = false
     private var lastPausedAtMs: Long = 0L
     private var toastJob: Job? = null
     private var regJob: Job? = null
@@ -97,6 +100,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         isBatteryUnrestricted = checkBatteryUnrestricted()
+        batteryBannerSnoozed = repo.isBatteryBannerSnoozed()
 
         if (repo.shouldAutoCheckUpdates()) {
             runUpdateCheck(silent = true)
@@ -107,8 +111,14 @@ class MainActivity : ComponentActivity() {
                 PryWarpScreen(
                     repo = repo,
                     isBatteryUnrestricted = isBatteryUnrestricted,
+                    batteryBannerSnoozed = batteryBannerSnoozed,
                     onRequestBatteryUnrestricted = { requestBatteryUnrestricted(openSettingsDirectly = false) },
                     onOpenAppBatterySettings = { requestBatteryUnrestricted(openSettingsDirectly = true) },
+                    onDismissBatteryBanner = {
+                        repo.snoozeBatteryBanner(7)
+                        batteryBannerSnoozed = true
+                        showToast("Напоминание скрыто на 7 дней (настройка всегда доступна в «Настр.»)")
+                    },
                     onToggleTunnel = { handleToggleTunnel() },
                     onRotateTunnel = { handleRotateTunnel() },
                     onReloadTunnelIfActive = { reloadIfRunning() },
@@ -133,6 +143,7 @@ class MainActivity : ComponentActivity() {
 
     @SuppressLint("BatteryLife")
     private fun requestBatteryUnrestricted(openSettingsDirectly: Boolean) {
+        openedBatterySettings = true
         if (!openSettingsDirectly && !checkBatteryUnrestricted()) {
             val directPrompt = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
                 data = Uri.parse("package:$packageName")
@@ -146,6 +157,29 @@ class MainActivity : ComponentActivity() {
                 return
             }
         }
+        // 1. Try direct MIUI / HyperOS per-app Battery Saver ("Контроль активности") screen
+        val miuiBatteryIntent = Intent().apply {
+            component = ComponentName(
+                "com.miui.powerkeeper",
+                "com.miui.powerkeeper.ui.HiddenAppsConfigActivity",
+            )
+            putExtra("package_name", packageName)
+            putExtra("package_label", "PryWarp")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (runCatching { startActivity(miuiBatteryIntent); true }.getOrDefault(false)) {
+            showToast("Выберите «Нет ограничений» в контроле активности")
+            return
+        }
+        // 2. Try standard Android Battery Optimization settings screen
+        val batteryOptIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (runCatching { startActivity(batteryOptIntent); true }.getOrDefault(false)) {
+            showToast("Найдите PryWarp и выберите «Не экономить / Без ограничений»")
+            return
+        }
+        // 3. Final fallback: App Info screen
         val appDetails = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
             data = Uri.fromParts("package", packageName, null)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -308,6 +342,16 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         // 1. Always re-check battery restriction right upon entering/returning to the app
         isBatteryUnrestricted = checkBatteryUnrestricted()
+        if (openedBatterySettings) {
+            openedBatterySettings = false
+            // On MIUI/HyperOS, setting "No restrictions" in HiddenAppsConfigActivity may not flip
+            // PowerManager.isIgnoringBatteryOptimizations immediately — snooze banner for 14 days
+            // so user isn't nagged right after configuring it.
+            if (!isBatteryUnrestricted) {
+                repo.snoozeBatteryBanner(14)
+            }
+        }
+        batteryBannerSnoozed = repo.isBatteryBannerSnoozed()
 
         // 1b. If user just granted "Install unknown apps" permission, resume verified APK install automatically!
         val queuedApk = pendingInstallApk
