@@ -32,6 +32,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -104,6 +105,7 @@ fun PryWarpScreen(
     onExportJson: () -> Unit,
     onImportJson: () -> Unit,
     onCheckUpdates: () -> Unit,
+    onDownloadAndInstallUpdate: () -> Unit = {},
     onOpenUrl: (String) -> Unit,
     toastMessage: String,
     onShowToast: (String) -> Unit,
@@ -243,6 +245,7 @@ fun PryWarpScreen(
             repo.updateSettings { it.copy(autoUpdateCheck = enabled) }
         },
         onCheckUpdates = onCheckUpdates,
+        onDownloadAndInstallUpdate = onDownloadAndInstallUpdate,
         onOpenUrl = onOpenUrl,
         onSelectAiDnsProvider = { provider ->
             repo.updateSettings { s ->
@@ -343,6 +346,7 @@ internal fun PryWarpScreenContent(
     onCopyGithubUrl: () -> Unit = {},
     onAutoUpdateToggle: (Boolean) -> Unit = {},
     onCheckUpdates: () -> Unit = {},
+    onDownloadAndInstallUpdate: () -> Unit = {},
     onOpenUrl: (String) -> Unit = {},
     onSelectAiDnsProvider: (AiDnsProvider) -> Unit = {},
     onToggleAiDnsOnlyMode: (Boolean) -> Unit = {},
@@ -480,6 +484,7 @@ internal fun PryWarpScreenContent(
                     onCopyGithubUrl = onCopyGithubUrl,
                     onAutoUpdateToggle = onAutoUpdateToggle,
                     onCheckUpdates = onCheckUpdates,
+                    onDownloadAndInstallUpdate = onDownloadAndInstallUpdate,
                     onOpenUrl = onOpenUrl,
                 )
             }
@@ -1666,6 +1671,7 @@ private fun SettingsTab(
     onCopyGithubUrl: () -> Unit,
     onAutoUpdateToggle: (Boolean) -> Unit,
     onCheckUpdates: () -> Unit,
+    onDownloadAndInstallUpdate: () -> Unit,
     onOpenUrl: (String) -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
@@ -1678,11 +1684,14 @@ private fun SettingsTab(
         item(key = "update_card") {
             SettingsCard(title = "Обновление приложения (GitHub)") {
                 val statusColor = when (updateState.status) {
-                    UpdateStatus.AVAILABLE -> PryColors.Ok
+                    UpdateStatus.AVAILABLE, UpdateStatus.READY_TO_INSTALL -> PryColors.Ok
+                    UpdateStatus.DOWNLOADING -> PryColors.Warn
                     UpdateStatus.ERROR -> PryColors.Err
                     else -> PryColors.TextMuted
                 }
-                val whenSuffix = if (updateState.checkedAt.isNotBlank()) " · ${updateState.checkedAt}" else ""
+                val whenSuffix = if (updateState.checkedAt.isNotBlank() && updateState.status != UpdateStatus.DOWNLOADING) {
+                    " · ${updateState.checkedAt}"
+                } else ""
                 Text(
                     text = "${updateState.message}$whenSuffix",
                     color = statusColor,
@@ -1690,13 +1699,26 @@ private fun SettingsTab(
                     lineHeight = 16.sp,
                 )
 
+                if (updateState.status == UpdateStatus.DOWNLOADING) {
+                    val progress = updateState.downloadProgress ?: 0f
+                    LinearProgressIndicator(
+                        progress = { progress.coerceIn(0f, 1f) },
+                        color = PryColors.Ok,
+                        trackColor = PryColors.InputBg,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                    )
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedButton(
                         onClick = onCheckUpdates,
-                        enabled = updateState.status != UpdateStatus.CHECKING,
+                        enabled = updateState.status != UpdateStatus.CHECKING && updateState.status != UpdateStatus.DOWNLOADING,
                         shape = RoundedCornerShape(8.dp),
                         colors = ButtonDefaults.outlinedButtonColors(
                             containerColor = PryColors.Surface,
@@ -1712,9 +1734,21 @@ private fun SettingsTab(
                         )
                     }
 
-                    if (updateState.status == UpdateStatus.AVAILABLE && updateState.downloadUrl.isNotBlank()) {
+                    val canInstallInApp = updateState.status == UpdateStatus.AVAILABLE ||
+                        updateState.status == UpdateStatus.DOWNLOADING ||
+                        updateState.status == UpdateStatus.READY_TO_INSTALL
+                    if (canInstallInApp && updateState.downloadUrl.isNotBlank()) {
+                        val btnText = when (updateState.status) {
+                            UpdateStatus.DOWNLOADING -> {
+                                val pct = ((updateState.downloadProgress ?: 0f) * 100f).toInt().coerceIn(0, 99)
+                                "Загрузка $pct%"
+                            }
+                            UpdateStatus.READY_TO_INSTALL -> "Установить"
+                            else -> "Обновить"
+                        }
                         Button(
-                            onClick = { onOpenUrl(updateState.downloadUrl) },
+                            onClick = onDownloadAndInstallUpdate,
+                            enabled = updateState.status != UpdateStatus.DOWNLOADING,
                             shape = RoundedCornerShape(8.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = PryColors.SuccessBg,
@@ -1723,7 +1757,7 @@ private fun SettingsTab(
                             border = BorderStroke(1.dp, PryColors.SuccessBorder),
                             modifier = Modifier.weight(1f).height(38.dp),
                         ) {
-                            Text("Скачать APK", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text(btnText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                         }
                     } else {
                         OutlinedButton(

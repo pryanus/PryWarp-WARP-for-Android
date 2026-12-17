@@ -168,5 +168,47 @@ class PryWarpUnitTest {
         assertEquals(1, com.prywarp.android.data.UpdateChecker.compareSemver("v1.0.1", "1.0.0"))
         assertEquals(0, com.prywarp.android.data.UpdateChecker.compareSemver("v1.0.0", "1.0.0"))
         assertEquals(-1, com.prywarp.android.data.UpdateChecker.compareSemver("1.0.0", "1.1.0"))
+
+        assertTrue(com.prywarp.android.data.UpdateChecker.isAllowedDownloadUrl("https://github.com/pryanus/PryWarp-WARP-for-Android/releases/download/v1.0.6/app.apk"))
+        assertTrue(com.prywarp.android.data.UpdateChecker.isAllowedDownloadUrl("https://release-assets.githubusercontent.com/github-production-release-asset/123.apk"))
+        assertFalse(com.prywarp.android.data.UpdateChecker.isAllowedDownloadUrl("http://github.com/evil.apk"))
+        assertFalse(com.prywarp.android.data.UpdateChecker.isAllowedDownloadUrl("https://evil.example.com/app.apk"))
+
+        val sampleBody = """
+            ### SHA-256
+            - `PryWarp-Android-v1.0.5-arm64.apk`: `d23a8aeb58e7d955f4fc6fe06e72eda8bdfda3f2f2faf140725f2086777dd619`
+            - `PryWarp-Android-v1.0.5-universal.apk`: `08f2c64de8300eda7a9d3556fa1f9c13eefa7df31083a14c887a1b41efffcfef`
+        """.trimIndent()
+        assertEquals(
+            "d23a8aeb58e7d955f4fc6fe06e72eda8bdfda3f2f2faf140725f2086777dd619",
+            com.prywarp.android.data.UpdateChecker.parseExpectedSha256FromReleaseBody(sampleBody, "PryWarp-Android-v1.0.5-arm64.apk"),
+        )
+
+        // Verify APK integrity check passes on valid ZIP+SHA256 and catches zero-hole corruption
+        val tmpApk = File.createTempFile("prywarp_test_", ".apk")
+        try {
+            val rng = java.util.Random(42L)
+            java.util.zip.ZipOutputStream(tmpApk.outputStream()).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("AndroidManifest.xml"))
+                zos.write(ByteArray(2048).also { rng.nextBytes(it) })
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry("classes.dex"))
+                zos.write(ByteArray(2048).also { rng.nextBytes(it) })
+                zos.closeEntry()
+            }
+            val goodSha = com.prywarp.android.data.UpdateChecker.computeSha256(tmpApk)
+            assertTrue(
+                com.prywarp.android.data.UpdateChecker.verifyDownloadedApk(tmpApk, tmpApk.length(), goodSha).isSuccess
+            )
+            // Corrupt middle bytes with zeros (simulating 3-thread Chrome download bug) -> MUST FAIL!
+            val bytes = tmpApk.readBytes()
+            for (i in 200 until 400) bytes[i] = 0
+            tmpApk.writeBytes(bytes)
+            assertTrue(
+                com.prywarp.android.data.UpdateChecker.verifyDownloadedApk(tmpApk, bytes.size.toLong(), goodSha).isFailure
+            )
+        } finally {
+            tmpApk.delete()
+        }
     }
 }
