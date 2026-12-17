@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import com.prywarp.android.data.AiDnsProbeItem
+import com.prywarp.android.data.AiDnsProvider
 import com.prywarp.android.data.AppRouteMode
 import com.prywarp.android.data.AwgProfile
 import com.prywarp.android.data.InstalledAppInfo
@@ -193,5 +195,28 @@ class PryWarpScreenshotTest {
             }
         }
         saveScreenshot("screen_05_battery_banner.png")
+    }
+
+    @Test
+    fun render06AiDnsTab() {
+        composeRule.setContent {
+            PryWarpTheme {
+                PryWarpScreenContent(
+                    settings = PryWarpSettings(
+                        aiDnsProvider = AiDnsProvider.AUTO,
+                        aiDnsOnlyMode = false,
+                    ),
+                    runtime = sampleRuntimeConnected.copy(activeAiDnsName = "Comss DNS"),
+                    installedApps = sampleApps,
+                    aiDnsProbes = listOf(
+                        AiDnsProbeItem("comss", "Comss DNS", "https://dns.comss.one/dns-query", "OK", 3, 3, 210, "3/3 AI · 210 мс", true, true, true),
+                        AiDnsProbeItem("zapret", "Zapret DNS", "https://dns.zapret.moe/dns-query", "OK", 3, 3, 620, "3/3 AI · 620 мс", true, true, true),
+                        AiDnsProbeItem("xbox", "Xbox DNS", "https://xbox-dns.ru/dns-query", "PARTIAL", 1, 3, 310, "1/3 AI · 310 мс", true, false, false),
+                    ),
+                    initialTab = MainTab.AI_DNS,
+                )
+            }
+        }
+        saveScreenshot("screen_06_ai_dns_tab.png")
     }
 }

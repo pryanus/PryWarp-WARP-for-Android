@@ -1,8 +1,11 @@
 package com.prywarp.android
 
+import com.prywarp.android.data.AiDnsCatalog
+import com.prywarp.android.data.AiDnsProvider
 import com.prywarp.android.data.AppRouteMode
 import com.prywarp.android.data.AwgProfile
 import com.prywarp.android.data.DomainDatabase
+import com.prywarp.android.data.MasqueAccount
 import com.prywarp.android.data.MihomoConfigBuilder
 import com.prywarp.android.data.PryWarpSettings
 import com.prywarp.android.data.RuleItem
@@ -126,6 +129,36 @@ class PryWarpUnitTest {
         assertEquals(AwgProfile.DNS, AwgProfile.rotationOrder[1])
         assertTrue(AwgProfile.MASQUE_H2.isMasque)
         assertEquals(AwgProfile.DNS, AwgProfile.fromKey("quic"))
+        assertTrue(AwgProfile.MASQUE_H3.isMasque)
+        assertEquals("h3", AwgProfile.MASQUE_H3.masqueNetwork)
+        assertEquals(25, MihomoConfigBuilder.AWG_KEEPALIVE_SECONDS)
+        // Dead 162.159.198.1 must NOT be in H2 pool, while both .2 and .1 are in H3 pool
+        assertFalse(MihomoConfigBuilder.MASQUE_H2_ENDPOINTS.any { it.first == "162.159.198.1" })
+        assertTrue(MihomoConfigBuilder.MASQUE_H2_ENDPOINTS.any { it.first == "162.159.198.2" })
+        assertEquals(2, MihomoConfigBuilder.MASQUE_H3_ENDPOINTS.size)
+        assertEquals(AiDnsProvider.OFF, defaults.aiDnsProvider)
+        assertFalse(defaults.aiDnsOnlyMode)
+        assertTrue(AiDnsCatalog.DEFAULT_ENABLED_IDS.contains("chatgpt"))
+        assertTrue(AiDnsCatalog.DEFAULT_ENABLED_IDS.contains("gemini"))
+        assertTrue(AiDnsCatalog.DEFAULT_ENABLED_IDS.contains("claude"))
+    }
+
+    @Test
+    fun testCandidateProbeYamlHasNoTunAndSupportsMasqueH3() {
+        val wg = WarpAccount("id", "priv", "pub", "peer", "172.16.0.2", "fd01::2", listOf(1, 2, 3), "")
+        val mq = MasqueAccount("mpriv", "mpeer", "172.16.0.2", "fd01::2", "")
+
+        val awgProbe = MihomoConfigBuilder.buildCandidateProbeYaml(wg, null, AwgProfile.TURBO, 0)
+        assertFalse("Candidate probe YAML must not declare tun:", awgProbe.contains("\ntun:"))
+        assertTrue(awgProbe.contains("persistent-keepalive: 25"))
+        assertTrue(awgProbe.contains("mode: mips"))
+
+        val h3Probe = MihomoConfigBuilder.buildCandidateProbeYaml(null, mq, AwgProfile.MASQUE_H3, 0)
+        assertFalse(h3Probe.contains("\ntun:"))
+        assertTrue(h3Probe.contains("type: masque"))
+        assertTrue(h3Probe.contains("network: h3"))
+        // Must NOT use MIPS on MASQUE (mihomo #3325 long-stream stall safety)
+        assertFalse(h3Probe.contains("mode: mips"))
     }
 
     @Test

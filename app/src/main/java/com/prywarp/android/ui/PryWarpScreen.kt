@@ -67,6 +67,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.prywarp.android.BuildConfig
 import com.prywarp.android.R
+import com.prywarp.android.data.AiDnsCatalog
+import com.prywarp.android.data.AiDnsProbeItem
+import com.prywarp.android.data.AiDnsProvider
 import com.prywarp.android.data.AppRouteMode
 import com.prywarp.android.data.AwgProfile
 import com.prywarp.android.data.CdnScanner
@@ -81,9 +84,12 @@ import com.prywarp.android.data.UpdateCheckState
 import com.prywarp.android.data.UpdateChecker
 import com.prywarp.android.data.UpdateStatus
 import com.prywarp.android.ui.theme.PryColors
+import com.prywarp.android.vpn.PryWarpVpnService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-internal enum class MainTab { SITES, APPS, SETTINGS }
+internal enum class MainTab { SITES, APPS, AI_DNS, SETTINGS }
 private enum class AppFilter { ALL, WARP, BYPASS }
 
 @Composable
@@ -106,7 +112,9 @@ fun PryWarpScreen(
     val runtime by repo.runtime.collectAsState()
     val installedApps by repo.installedApps.collectAsState()
     val updateState by repo.updateState.collectAsState()
+    val aiDnsProbes by repo.aiDnsProbeResults.collectAsState()
     var scanningDomain by remember { mutableStateOf<String?>(null) }
+    var probingAiDns by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     PryWarpScreenContent(
@@ -114,6 +122,8 @@ fun PryWarpScreen(
         runtime = runtime,
         installedApps = installedApps,
         updateState = updateState,
+        aiDnsProbes = aiDnsProbes,
+        probingAiDns = probingAiDns,
         isBatteryUnrestricted = isBatteryUnrestricted,
         onRequestBatteryUnrestricted = onRequestBatteryUnrestricted,
         onOpenAppBatterySettings = onOpenAppBatterySettings,
@@ -234,6 +244,66 @@ fun PryWarpScreen(
         },
         onCheckUpdates = onCheckUpdates,
         onOpenUrl = onOpenUrl,
+        onSelectAiDnsProvider = { provider ->
+            repo.updateSettings { s ->
+                s.copy(
+                    aiDnsProvider = provider,
+                    aiDnsOnlyMode = if (provider == AiDnsProvider.OFF) false else s.aiDnsOnlyMode,
+                )
+            }
+            onReloadTunnelIfActive()
+            val label = if (provider == AiDnsProvider.OFF) "AI DNS выключен" else "AI DNS: ${provider.title}"
+            onShowToast(label)
+        },
+        onToggleAiDnsOnlyMode = { onlyMode ->
+            repo.updateSettings { s ->
+                val prov = if (onlyMode && s.aiDnsProvider == AiDnsProvider.OFF) AiDnsProvider.AUTO else s.aiDnsProvider
+                s.copy(aiDnsOnlyMode = onlyMode, aiDnsProvider = prov)
+            }
+            onReloadTunnelIfActive()
+            onShowToast(if (onlyMode) "Режим: только AI DNS (без WARP)" else "Режим: WARP + AI DNS")
+        },
+        onSaveAiDnsCustomUrl = { rawUrl ->
+            val trimmed = rawUrl.trim()
+            repo.updateSettings { s ->
+                s.copy(
+                    aiDnsCustomUrl = trimmed,
+                    aiDnsProvider = if (trimmed.isNotBlank()) AiDnsProvider.CUSTOM else s.aiDnsProvider,
+                )
+            }
+            onReloadTunnelIfActive()
+            onShowToast(if (trimmed.isNotBlank()) "Свой DNS сохранён" else "Свой DNS очищен")
+        },
+        onToggleAiDnsService = { svcId ->
+            repo.toggleAiDnsService(svcId)
+            onReloadTunnelIfActive()
+        },
+        onProbeAiDns = {
+            if (!probingAiDns) {
+                probingAiDns = true
+                scope.launch {
+                    val raw = withContext(Dispatchers.IO) {
+                        runCatching {
+                            prywarpcore.Prywarpcore.probeAiDnsJson(settings.aiDnsCustomUrl, 5_500L)
+                        }.getOrDefault("")
+                    }
+                    val items = PryWarpVpnService.parseAiDnsProbeResults(raw)
+                    if (items.isNotEmpty()) {
+                        repo.setAiDnsProbeResults(items)
+                        val best = items.firstOrNull { it.okCount > 0 }
+                        if (best != null) {
+                            repo.saveCachedAutoAiDns(best.name, best.url)
+                            onShowToast("Лучший: ${best.name} (${best.latencyMs} мс)")
+                        } else {
+                            onShowToast("Рабочий AI DNS сейчас не ответил")
+                        }
+                    } else {
+                        onShowToast("Не удалось проверить AI DNS")
+                    }
+                    probingAiDns = false
+                }
+            }
+        },
     )
 }
 
@@ -243,6 +313,8 @@ internal fun PryWarpScreenContent(
     runtime: TunnelRuntimeState,
     installedApps: List<InstalledAppInfo>,
     updateState: UpdateCheckState = UpdateCheckState(),
+    aiDnsProbes: List<AiDnsProbeItem> = emptyList(),
+    probingAiDns: Boolean = false,
     isBatteryUnrestricted: Boolean = true,
     onRequestBatteryUnrestricted: () -> Unit = {},
     onOpenAppBatterySettings: () -> Unit = {},
@@ -272,6 +344,11 @@ internal fun PryWarpScreenContent(
     onAutoUpdateToggle: (Boolean) -> Unit = {},
     onCheckUpdates: () -> Unit = {},
     onOpenUrl: (String) -> Unit = {},
+    onSelectAiDnsProvider: (AiDnsProvider) -> Unit = {},
+    onToggleAiDnsOnlyMode: (Boolean) -> Unit = {},
+    onSaveAiDnsCustomUrl: (String) -> Unit = {},
+    onToggleAiDnsService: (String) -> Unit = {},
+    onProbeAiDns: () -> Unit = {},
 ) {
     var activeTab by remember { mutableStateOf(initialTab) }
     var domainInput by remember { mutableStateOf("") }
@@ -330,11 +407,12 @@ internal fun PryWarpScreenContent(
             onToggleMode = onToggleRouteAll,
         )
 
-        // 4. 3-Tab Strip (Сайты | Приложения | Настройки)
+        // 4. 4-Tab Strip (Сайты | Прилож. | AI DNS | Настр.)
         TabStrip(
             activeTab = activeTab,
             sitesBadge = if (settings.routeAllSites) "(Все)" else if (activePresetsCount > 0) "($activePresetsCount)" else "",
             appsBadge = if (configuredAppsCount > 0) "($configuredAppsCount)" else "",
+            aiDnsActive = settings.aiDnsProvider != AiDnsProvider.OFF,
             hasUpdateAvailable = updateState.status == UpdateStatus.AVAILABLE,
             onSelect = { activeTab = it },
         )
@@ -374,6 +452,18 @@ internal fun PryWarpScreenContent(
                         showAppPicker = true
                     },
                     onModeChange = onAppModeChange,
+                )
+
+                MainTab.AI_DNS -> AiDnsTab(
+                    settings = settings,
+                    runtime = runtime,
+                    probes = aiDnsProbes,
+                    probing = probingAiDns,
+                    onSelectProvider = onSelectAiDnsProvider,
+                    onToggleOnlyMode = onToggleAiDnsOnlyMode,
+                    onSaveCustomUrl = onSaveAiDnsCustomUrl,
+                    onToggleService = onToggleAiDnsService,
+                    onProbe = onProbeAiDns,
                 )
 
                 MainTab.SETTINGS -> SettingsTab(
@@ -492,6 +582,7 @@ private fun TunnelStatusCard(
     onToggle: () -> Unit,
     onRotate: () -> Unit,
 ) {
+    val isDnsOnly = runtime.activeProfile == "ai_dns"
     val dotColor = when (runtime.status) {
         TunnelStatus.CONNECTED -> PryColors.Ok
         TunnelStatus.CONNECTING -> PryColors.Warn
@@ -499,24 +590,29 @@ private fun TunnelStatusCard(
         TunnelStatus.STOPPED -> PryColors.TextMuted
     }
     val titleText = when (runtime.status) {
-        TunnelStatus.CONNECTED -> "WARP работает"
-        TunnelStatus.CONNECTING -> "Подключение WARP..."
+        TunnelStatus.CONNECTED -> if (isDnsOnly) "AI DNS работает" else "WARP работает"
+        TunnelStatus.CONNECTING -> if (runtime.reconnecting) "Ожидание сети..." else "Подключение..."
         TunnelStatus.ERROR -> "Ошибка туннеля WARP"
         TunnelStatus.STOPPED -> "WARP выключен"
     }
     val metaText = when (runtime.status) {
-        TunnelStatus.CONNECTED -> buildList {
-            if (runtime.warpColo.isNotBlank()) add(runtime.warpColo)
-            val profLabel = if (runtime.activeProfile == "masque_h2") {
-                "MASQUE HTTP/2"
-            } else {
-                "AWG ${runtime.activeProfile.ifBlank { "turbo" }}"
-            }
-            add(profLabel)
-            runtime.latencyMs?.let { add("$it мс") }
-            runtime.speedMbps?.takeIf { it >= 1.0 }?.let { add("${it.toInt()} Мбит/с") }
-            if (runtime.activeEndpoint.isNotBlank()) add(runtime.activeEndpoint)
-        }.joinToString(" · ")
+        TunnelStatus.CONNECTED -> if (isDnsOnly) {
+            "SmartDNS: ${runtime.activeAiDnsName.ifBlank { "AI DNS" }} · без туннеля WARP"
+        } else {
+            buildList {
+                if (runtime.warpColo.isNotBlank()) add(runtime.warpColo)
+                val profLabel = when (runtime.activeProfile) {
+                    "masque_h3" -> "MASQUE HTTP/3"
+                    "masque_h2" -> "MASQUE HTTP/2"
+                    else -> "AWG ${runtime.activeProfile.ifBlank { "turbo" }}"
+                }
+                add(profLabel)
+                runtime.latencyMs?.let { add("$it мс") }
+                runtime.speedMbps?.takeIf { it >= 1.0 }?.let { add("${it.toInt()} Мбит/с") }
+                if (runtime.activeAiDnsName.isNotBlank()) add("AI DNS")
+                if (runtime.activeEndpoint.isNotBlank()) add(runtime.activeEndpoint)
+            }.joinToString(" · ")
+        }
 
         TunnelStatus.CONNECTING -> runtime.statusDetail.ifBlank { "Поднимаем AmneziaWG и выбираем быстрый узел" }
         TunnelStatus.ERROR -> runtime.errorMessage.ifBlank { "Не удалось поднять туннель" }
@@ -635,22 +731,24 @@ private fun TunnelStatusCard(
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
-                OutlinedButton(
-                    onClick = onRotate,
-                    shape = RoundedCornerShape(8.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = PryColors.Surface,
-                        contentColor = PryColors.TextPrimary,
-                    ),
-                    border = BorderStroke(1.dp, PryColors.ControlBorder),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                    modifier = Modifier.height(38.dp),
-                ) {
-                    Text(
-                        text = "Сброс узла",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                if (!isDnsOnly) {
+                    OutlinedButton(
+                        onClick = onRotate,
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = PryColors.Surface,
+                            contentColor = PryColors.TextPrimary,
+                        ),
+                        border = BorderStroke(1.dp, PryColors.ControlBorder),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                        modifier = Modifier.height(38.dp),
+                    ) {
+                        Text(
+                            text = "Сброс узла",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 }
             }
         }
@@ -733,12 +831,13 @@ private fun TabStrip(
     activeTab: MainTab,
     sitesBadge: String,
     appsBadge: String,
+    aiDnsActive: Boolean,
     hasUpdateAvailable: Boolean,
     onSelect: (MainTab) -> Unit,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         TabPill(
             label = "Сайты $sitesBadge".trim(),
@@ -748,18 +847,25 @@ private fun TabStrip(
             modifier = Modifier.weight(1f),
         )
         TabPill(
-            label = "Приложения $appsBadge".trim(),
+            label = "Прилож. $appsBadge".trim(),
             selected = activeTab == MainTab.APPS,
             showAlertDot = false,
             onClick = { onSelect(MainTab.APPS) },
             modifier = Modifier.weight(1f),
         )
         TabPill(
-            label = "Настройки",
+            label = "AI DNS",
+            selected = activeTab == MainTab.AI_DNS,
+            showAlertDot = aiDnsActive,
+            onClick = { onSelect(MainTab.AI_DNS) },
+            modifier = Modifier.weight(0.85f),
+        )
+        TabPill(
+            label = "Настр.",
             selected = activeTab == MainTab.SETTINGS,
             showAlertDot = hasUpdateAvailable,
             onClick = { onSelect(MainTab.SETTINGS) },
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.weight(0.85f),
         )
     }
 }
@@ -1702,7 +1808,7 @@ private fun SettingsTab(
         item(key = "awg_card") {
             SettingsCard(title = "Туннель Cloudflare WARP (AmneziaWG 1.5)") {
                 Text(
-                    text = "mipstack + BBR, 24 проверенных узла, экономия заряда во сне и резервный HTTP/2",
+                    text = "mipstack + BBR, 24 узла, keepalive 25с (анти-обрыв CGNAT), резервный HTTP/3 и HTTP/2",
                     color = PryColors.TextMuted,
                     fontSize = 12.sp,
                     lineHeight = 16.sp,
@@ -1864,6 +1970,282 @@ private fun SettingsTab(
                         lineHeight = 15.sp,
                         fontFamily = FontFamily.Monospace,
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AiDnsTab(
+    settings: PryWarpSettings,
+    runtime: TunnelRuntimeState,
+    probes: List<AiDnsProbeItem>,
+    probing: Boolean,
+    onSelectProvider: (AiDnsProvider) -> Unit,
+    onToggleOnlyMode: (Boolean) -> Unit,
+    onSaveCustomUrl: (String) -> Unit,
+    onToggleService: (String) -> Unit,
+    onProbe: () -> Unit,
+) {
+    val isEnabled = settings.aiDnsProvider != AiDnsProvider.OFF
+    var customDraft by remember(settings.aiDnsCustomUrl) { mutableStateOf(settings.aiDnsCustomUrl) }
+    val probeMap = remember(probes) { probes.associateBy { it.id } }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(bottom = 12.dp),
+    ) {
+        item(key = "ai_dns_header") {
+            SettingsCard(title = "AI DNS-свитчер") {
+                Text(
+                    text = "Точечно подменяет DNS только для выбранных AI-сервисов напрямую (без лишнего туннеля) — ВК, банки и локальные сайты остаются на обычном DNS.",
+                    color = PryColors.TextMuted,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text(
+                            text = if (isEnabled) "AI DNS включён" else "AI DNS выключен",
+                            color = if (isEnabled) PryColors.Ok else PryColors.TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        val sub = when {
+                            !isEnabled -> "Нажмите, чтобы включить автоподбор SmartDNS"
+                            runtime.activeAiDnsName.isNotBlank() -> "Активен: ${runtime.activeAiDnsName}"
+                            else -> "Провайдер: ${settings.aiDnsProvider.title}"
+                        }
+                        Text(
+                            text = sub,
+                            color = PryColors.TextMuted,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    Switch(
+                        checked = isEnabled,
+                        onCheckedChange = { checked ->
+                            onSelectProvider(if (checked) AiDnsProvider.AUTO else AiDnsProvider.OFF)
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = PryColors.SuccessBg,
+                            uncheckedThumbColor = PryColors.TextMuted,
+                            uncheckedTrackColor = PryColors.InputBg,
+                        ),
+                    )
+                }
+
+                if (isEnabled) {
+                    HorizontalDivider(thickness = 1.dp, color = PryColors.Border)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                text = "Только AI DNS (без WARP)",
+                                color = PryColors.TextPrimary,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "Не поднимает WARP-туннель · почти нулевой расход батареи",
+                                color = PryColors.TextMuted,
+                                fontSize = 11.5.sp,
+                                lineHeight = 15.sp,
+                            )
+                        }
+                        Switch(
+                            checked = settings.aiDnsOnlyMode,
+                            onCheckedChange = onToggleOnlyMode,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = PryColors.Blue,
+                                uncheckedThumbColor = PryColors.TextMuted,
+                                uncheckedTrackColor = PryColors.InputBg,
+                            ),
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(
+                        onClick = onProbe,
+                        enabled = !probing,
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = PryColors.Surface,
+                            contentColor = PryColors.TextPrimary,
+                        ),
+                        border = BorderStroke(1.dp, PryColors.ControlBorder),
+                        modifier = Modifier.fillMaxWidth().height(38.dp),
+                    ) {
+                        Text(
+                            text = if (probing) "Проверка DoH + TLS..." else "Проверить все AI DNS",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+        }
+
+        item(key = "ai_dns_providers") {
+            SettingsCard(title = "Провайдер SmartDNS") {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val selectable = remember { AiDnsProvider.entries.filter { it != AiDnsProvider.OFF } }
+                    for (prov in selectable) {
+                        val selected = settings.aiDnsProvider == prov
+                        val probe = probeMap[prov.key]
+                        val badgeText = when {
+                            probe != null -> probe.detail
+                            selected -> "Выбран"
+                            else -> ""
+                        }
+                        val badgeColor = when (probe?.status) {
+                            "OK" -> PryColors.Ok
+                            "PARTIAL" -> PryColors.Warn
+                            "DEAD" -> PryColors.Err
+                            else -> if (selected) PryColors.Ok else PryColors.TextMuted
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (selected) PryColors.TabActiveBg else PryColors.InputBg)
+                                .border(
+                                    1.dp,
+                                    if (selected) PryColors.TabActiveBorder else PryColors.Border,
+                                    RoundedCornerShape(8.dp),
+                                )
+                                .clickable { onSelectProvider(prov) }
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(
+                                    text = prov.title,
+                                    color = if (selected) PryColors.TabActiveText else PryColors.TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                )
+                                Text(
+                                    text = prov.subtitle,
+                                    color = PryColors.TextMuted,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (badgeText.isNotBlank()) {
+                                Text(
+                                    text = badgeText,
+                                    color = badgeColor,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (settings.aiDnsProvider == AiDnsProvider.CUSTOM) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        PryTextField(
+                            value = customDraft,
+                            onValueChange = { customDraft = it },
+                            placeholder = "https://dns.example/dns-query или IP",
+                            onDone = { onSaveCustomUrl(customDraft) },
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedButton(
+                            onClick = { onSaveCustomUrl(customDraft) },
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = PryColors.Surface,
+                                contentColor = PryColors.TextPrimary,
+                            ),
+                            border = BorderStroke(1.dp, PryColors.ControlBorder),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(40.dp),
+                        ) {
+                            Text("OK", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+
+        item(key = "ai_dns_services") {
+            SettingsCard(title = "Сервисы через AI DNS") {
+                Text(
+                    text = "Если домен уже добавлен в список WARP на вкладке «Сайты», приоритет останется за WARP.",
+                    color = PryColors.TextMuted,
+                    fontSize = 11.5.sp,
+                    lineHeight = 15.sp,
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (svc in AiDnsCatalog.SERVICES) {
+                        val checked = svc.id in settings.aiDnsEnabledServices
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(PryColors.InputBg)
+                                .border(1.dp, PryColors.Border, RoundedCornerShape(8.dp))
+                                .clickable { onToggleService(svc.id) }
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(
+                                    text = svc.name,
+                                    color = PryColors.TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = svc.summary,
+                                    color = PryColors.TextMuted,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Switch(
+                                checked = checked,
+                                onCheckedChange = { onToggleService(svc.id) },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = PryColors.SuccessBg,
+                                    uncheckedThumbColor = PryColors.TextMuted,
+                                    uncheckedTrackColor = PryColors.Surface,
+                                ),
+                            )
+                        }
+                    }
                 }
             }
         }

@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -32,6 +33,26 @@ class PryWarpRepository(private val context: Context) {
     private val _updateState = MutableStateFlow(UpdateCheckState())
     val updateState: StateFlow<UpdateCheckState> = _updateState.asStateFlow()
 
+    private val _aiDnsProbeResults = MutableStateFlow<List<AiDnsProbeItem>>(emptyList())
+    val aiDnsProbeResults: StateFlow<List<AiDnsProbeItem>> = _aiDnsProbeResults.asStateFlow()
+
+    fun setAiDnsProbeResults(items: List<AiDnsProbeItem>) {
+        _aiDnsProbeResults.value = items
+    }
+
+    fun loadCachedAutoAiDns(): Pair<String, String> {
+        val name = prefs.getString(KEY_AUTO_AI_DNS_NAME, "") ?: ""
+        val url = prefs.getString(KEY_AUTO_AI_DNS_URL, "") ?: ""
+        return name to url
+    }
+
+    fun saveCachedAutoAiDns(name: String, url: String) {
+        prefs.edit()
+            .putString(KEY_AUTO_AI_DNS_NAME, name)
+            .putString(KEY_AUTO_AI_DNS_URL, url)
+            .apply()
+    }
+
     fun setUpdateState(state: UpdateCheckState) {
         _updateState.value = state
     }
@@ -53,7 +74,7 @@ class PryWarpRepository(private val context: Context) {
     }
 
     fun updateRuntime(transform: (TunnelRuntimeState) -> TunnelRuntimeState) {
-        _runtime.value = transform(_runtime.value)
+        _runtime.update(transform)
     }
 
     fun appendLog(line: String) {
@@ -147,11 +168,21 @@ class PryWarpRepository(private val context: Context) {
     }
 
     fun updateSettings(transform: (PryWarpSettings) -> PryWarpSettings): PryWarpSettings {
-        val updated = transform(_settings.value)
-        _settings.value = updated
+        var updated: PryWarpSettings = _settings.value
+        _settings.update { cur ->
+            transform(cur).also { updated = it }
+        }
         persistSettings(updated)
         refreshAppModesInList(updated)
         return updated
+    }
+
+    fun toggleAiDnsService(serviceId: String) {
+        updateSettings { s ->
+            val next = s.aiDnsEnabledServices.toMutableSet()
+            if (serviceId in next) next.remove(serviceId) else next.add(serviceId)
+            s.copy(aiDnsEnabledServices = next)
+        }
     }
 
     fun addCustomDomain(rawInput: String): Result<RuleItem> {
@@ -413,6 +444,17 @@ class PryWarpRepository(private val context: Context) {
             migrateLegacy(legacyYoutube, "youtube.com")
             migrateLegacy(legacyDiscord, "discord.com")
 
+            val aiSvcs = mutableSetOf<String>()
+            val aiArr = j.optJSONArray("aiDnsEnabledServices")
+            if (aiArr != null) {
+                for (i in 0 until aiArr.length()) {
+                    val v = aiArr.optString(i).trim()
+                    if (v.isNotEmpty()) aiSvcs.add(v)
+                }
+            } else {
+                aiSvcs.addAll(AiDnsCatalog.DEFAULT_ENABLED_IDS)
+            }
+
             PryWarpSettings(
                 discordEnabled = false,
                 youtubeEnabled = false,
@@ -426,6 +468,10 @@ class PryWarpRepository(private val context: Context) {
                 ipv6Enabled = j.optBoolean("ipv6Enabled", false),
                 githubUrl = j.optString("githubUrl", UpdateChecker.DEFAULT_GITHUB_URL).ifBlank { UpdateChecker.DEFAULT_GITHUB_URL },
                 autoUpdateCheck = j.optBoolean("autoUpdateCheck", true),
+                aiDnsProvider = AiDnsProvider.fromKey(j.optString("aiDnsProvider", "off")),
+                aiDnsOnlyMode = j.optBoolean("aiDnsOnlyMode", false),
+                aiDnsCustomUrl = j.optString("aiDnsCustomUrl", ""),
+                aiDnsEnabledServices = aiSvcs,
             )
         } catch (_: Throwable) {
             PryWarpSettings()
@@ -444,6 +490,10 @@ class PryWarpRepository(private val context: Context) {
             put("ipv6Enabled", s.ipv6Enabled)
             put("githubUrl", s.githubUrl)
             put("autoUpdateCheck", s.autoUpdateCheck)
+            put("aiDnsProvider", s.aiDnsProvider.key)
+            put("aiDnsOnlyMode", s.aiDnsOnlyMode)
+            put("aiDnsCustomUrl", s.aiDnsCustomUrl)
+            put("aiDnsEnabledServices", JSONArray(s.aiDnsEnabledServices.toList()))
 
             val rulesArr = JSONArray()
             for (r in s.customRules) {
@@ -473,5 +523,7 @@ class PryWarpRepository(private val context: Context) {
         private const val KEY_MASQUE_ACCOUNT = "masque_account_json"
         private const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
         private const val KEY_WANT_CONNECTED = "want_connected"
+        private const val KEY_AUTO_AI_DNS_NAME = "auto_ai_dns_name"
+        private const val KEY_AUTO_AI_DNS_URL = "auto_ai_dns_url"
     }
 }

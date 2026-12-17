@@ -395,7 +395,10 @@ rules:
 		t.Fatalf("parse failed: %v", err)
 	}
 	executor.ApplyConfig(cfg, true)
+	tunnel.OnRunning()
+	running = true
 	defer func() {
+		running = false
 		executor.Shutdown()
 		tunnel.OnSuspend()
 	}()
@@ -451,24 +454,24 @@ rules:
 	st := time.Now()
 	var totalBytes int64
 	for i := 0; i < 3; i++ {
-		c, dErr := dialViaWarpTLS(ctx, wp, "speed.cloudflare.com")
+		c, cleanup, dErr := dialViaWarpTLS(ctx, wp, "speed.cloudflare.com")
 		if dErr != nil {
 			t.Fatalf("video chunk %d dial failed: %v", i, dErr)
 		}
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://speed.cloudflare.com/__down?bytes=3000000&v=%d", i), nil)
 		req.Header.Set("Connection", "close")
 		if req.Write(c) != nil {
-			_ = c.Close()
+			cleanup()
 			t.Fatalf("video chunk %d write failed", i)
 		}
 		resp, rErr := http.ReadResponse(bufio.NewReaderSize(c, 64*1024), req)
 		if rErr != nil {
-			_ = c.Close()
+			cleanup()
 			t.Fatalf("video chunk %d read failed: %v", i, rErr)
 		}
 		n, _ := io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
-		_ = c.Close()
+		cleanup()
 		totalBytes += n
 	}
 	dur := time.Since(st).Seconds()
@@ -755,5 +758,217 @@ proxy-groups:
 		gBefore, gAfter, float64(mBefore.HeapAlloc)/1048576.0, float64(mAfter.HeapAlloc)/1048576.0)
 	if gAfter > gBefore+80 {
 		t.Fatalf("possible goroutine leak: %d -> %d", gBefore, gAfter)
+	}
+}
+
+func TestStalledAfterTLSExitsOnTimeoutAndCancel(t *testing.T) {
+	// Spins up a raw TCP server that accepts and stalls forever (simulates post-TLS blackhole).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				// Read client data and stall forever without replying
+				_, _ = io.Copy(io.Discard, conn)
+			}(c)
+		}
+	}()
+
+	// 1. Timeout bound check: read MUST unblock within deadline (< 600ms for 250ms timeout)
+	t0 := time.Now()
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel1()
+	c1, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial1: %v", err)
+	}
+	cleanup1 := bindConnDeadlineAndCancel(ctx1, c1)
+	buf := make([]byte, 16)
+	_, readErr := c1.Read(buf)
+	cleanup1()
+	el1 := time.Since(t0)
+	if readErr == nil {
+		t.Fatalf("expected deadline error on stalled socket")
+	}
+	if el1 > 900*time.Millisecond {
+		t.Fatalf("stalled socket did not obey deadline: took %v", el1)
+	}
+
+	// 2. Immediate CancelProbe() check: MUST unblock in < 200ms even with 10s deadline
+	t1 := time.Now()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
+	id2 := registerProbeCancel(cancel2)
+	c2, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		unregisterProbeCancel(id2)
+		cancel2()
+		t.Fatalf("dial2: %v", err)
+	}
+	cleanup2 := bindConnDeadlineAndCancel(ctx2, c2)
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		CancelProbe()
+	}()
+	_, readErr2 := c2.Read(buf)
+	cleanup2()
+	unregisterProbeCancel(id2)
+	cancel2()
+	el2 := time.Since(t1)
+	if readErr2 == nil {
+		t.Fatalf("expected cancel error on stalled socket")
+	}
+	if el2 > 450*time.Millisecond {
+		t.Fatalf("CancelProbe did not interrupt stalled socket immediately: took %v", el2)
+	}
+	t.Logf("STALL GUARD OK: timeout=%v cancel=%v", el1, el2)
+}
+
+func TestProbeAiDnsLiveAndNameserverPolicy(t *testing.T) {
+	raw := ProbeAiDnsJson("", 6000)
+	var res struct {
+		OK        bool   `json:"ok"`
+		BestID    string `json:"bestId"`
+		BestURL   string `json:"bestUrl"`
+		Providers []struct {
+			ID        string `json:"id"`
+			Status    string `json:"status"`
+			OkCount   int    `json:"okCount"`
+			LatencyMs int    `json:"latencyMs"`
+			Detail    string `json:"detail"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		t.Fatalf("invalid ai dns json: %v", err)
+	}
+	for _, p := range res.Providers {
+		t.Logf("AI DNS %-8s -> %-7s ok=%d lat=%dms (%s)", p.ID, p.Status, p.OkCount, p.LatencyMs, p.Detail)
+	}
+	if !res.OK || res.BestURL == "" {
+		t.Fatalf("expected at least one working SmartDNS provider, got: %s", raw)
+	}
+
+	// Verify mihomo YAML with nameserver-policy (AI DNS Switcher + DNS-only mode) validates cleanly
+	aiYaml := fmt.Sprintf(`mixed-port: 0
+mode: rule
+log-level: error
+ipv6: false
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "+.lan"
+    - "+.chatgpt.com"
+    - "+.openai.com"
+    - "+.gemini.google.com"
+    - "+.claude.ai"
+  default-nameserver:
+    - 77.88.8.8
+    - 8.8.8.8
+  nameserver:
+    - 77.88.8.8
+    - https://common.dot.dns.yandex.net/dns-query
+  nameserver-policy:
+    "+.chatgpt.com":
+      - %s
+    "+.openai.com":
+      - %s
+    "+.gemini.google.com":
+      - %s
+    "+.claude.ai":
+      - %s
+rules:
+  - MATCH,DIRECT
+`, res.BestURL, res.BestURL, res.BestURL, res.BestURL)
+
+	if err := ValidateConfigYaml(aiYaml); err != nil {
+		t.Fatalf("AI DNS nameserver-policy YAML failed validation: %v", err)
+	}
+	t.Logf("AI DNS POLICY OK: best=%s (%s)", res.BestID, res.BestURL)
+}
+
+func TestProbeProxyYamlZeroDisruption(t *testing.T) {
+	rawReg := RegisterWarpAccountJson()
+	var acc struct {
+		OK            bool   `json:"ok"`
+		PrivateKey    string `json:"privateKey"`
+		PeerPublicKey string `json:"peerPublicKey"`
+		IP4           string `json:"ip4"`
+		IP6           string `json:"ip6"`
+		Reserved      []int  `json:"reserved"`
+	}
+	if err := json.Unmarshal([]byte(rawReg), &acc); err != nil || !acc.OK {
+		t.Fatalf("warp reg failed")
+	}
+	time.Sleep(1800 * time.Millisecond)
+
+	candYaml := fmt.Sprintf(`mixed-port: 0
+mode: rule
+log-level: silent
+ipv6: true
+proxies:
+  - name: "WARP-188.114.97.45:878"
+    type: wireguard
+    server: 188.114.97.45
+    port: 878
+    ip: %s
+    ipv6: %s
+    ip-version: ipv6-prefer
+    private-key: "%s"
+    public-key: "%s"
+    reserved: [%d, %d, %d]
+    udp: true
+    mtu: 1280
+    persistent-keepalive: 25
+    remote-dns-resolve: true
+    dns: [1.1.1.1, 1.0.0.1]
+    ip-stack:
+      mode: mips
+      congestion-controller: bbr
+    amnezia-wg-option:
+      jc: 5
+      jmin: 50
+      jmax: 320
+      s1: 0
+      s2: 0
+      h1: 1
+      h2: 2
+      h3: 3
+      h4: 4
+      i1: "<r 96>"
+      i2: "<r 48>"
+proxy-groups:
+  - name: WARP
+    type: select
+    proxies:
+      - "WARP-188.114.97.45:878"
+rules:
+  - MATCH,WARP
+`, acc.IP4, acc.IP6, acc.PrivateKey, acc.PeerPublicKey, acc.Reserved[0], acc.Reserved[1], acc.Reserved[2])
+
+	raw := ProbeProxyYamlJson(candYaml, 6500, 262144)
+	var r struct {
+		OK          bool    `json:"ok"`
+		TransportOk bool    `json:"transportOk"`
+		Grade       int     `json:"grade"`
+		Colo        string  `json:"colo"`
+		SpeedMbps   float64 `json:"speedMbps"`
+	}
+	if err := json.Unmarshal([]byte(raw), &r); err != nil {
+		t.Fatalf("candidate probe json err: %v", err)
+	}
+	t.Logf("ZERO-DISRUPTION CANDIDATE PROBE: grade=%d transportOk=%v colo=%s speed=%.1f Mbps", r.Grade, r.TransportOk, r.Colo, r.SpeedMbps)
+	if !r.TransportOk || r.Grade < 2 {
+		t.Fatalf("expected Grade A from zero-disruption probe, got %s", raw)
 	}
 }

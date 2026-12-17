@@ -3,3 +3,5 @@
 package prywarpcore
 
 func initPlatformDNS() {}
+
+func updatePlatformDNSServers(_ []string) {}

@@ -20,6 +20,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.prywarp.android.data.AiDnsProvider
 import com.prywarp.android.data.TunnelStatus
 import com.prywarp.android.data.UpdateCheckState
 import com.prywarp.android.data.UpdateChecker
@@ -259,7 +260,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestVpnAndStart() {
-        if (repo.loadWarpAccount() == null) {
+        val s = repo.settings.value
+        val needsAwgUpfront = !(s.aiDnsOnlyMode && s.aiDnsProvider != AiDnsProvider.OFF) && !s.awgProfile.isMasque
+        if (needsAwgUpfront && repo.loadWarpAccount() == null) {
             regJob?.cancel()
             regJob = lifecycleScope.launch {
                 repo.updateRuntime {

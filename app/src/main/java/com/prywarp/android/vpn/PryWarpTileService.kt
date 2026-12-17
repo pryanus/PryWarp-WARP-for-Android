@@ -57,8 +57,12 @@ class PryWarpTileService : TileService() {
         tile.label = "PryWarp"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when (rt.status) {
-                TunnelStatus.CONNECTED -> if (routeAll) "Все сайты" else "Избранные"
-                TunnelStatus.CONNECTING -> "Подключение..."
+                TunnelStatus.CONNECTED -> when {
+                    rt.activeProfile == "ai_dns" -> "AI DNS"
+                    routeAll -> "Все сайты"
+                    else -> "Избранные"
+                }
+                TunnelStatus.CONNECTING -> if (rt.reconnecting) "Ожидание сети" else "Подключение..."
                 TunnelStatus.ERROR -> "Ошибка"
                 TunnelStatus.STOPPED -> "Выключен"
             }

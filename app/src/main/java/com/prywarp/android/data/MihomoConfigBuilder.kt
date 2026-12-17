@@ -3,22 +3,22 @@ package com.prywarp.android.data
 object MihomoConfigBuilder {
 
     // Curated 24-endpoint Cloudflare WARP pool (all benchmarked live on 4K/media throughput):
-    // Top 19 are verified high-speed European-exit (ARN) endpoints (23-31 Mbps cold burst / 140+ Mbps sustained),
+    // Top 19 are verified high-speed European-exit (ARN) endpoints across diverse subnets (162.159, 188.114, 8.39),
     // followed by 5 multi-subnet reserve cushion endpoints for ISP route diversity.
     val AWG_ENDPOINTS: List<Pair<String, Int>> = listOf(
         "162.159.192.10" to 880,
         "188.114.97.45" to 878,
+        "8.39.125.10" to 894,
         "188.114.96.1" to 500,
+        "162.159.192.8" to 500,
+        "8.39.125.4" to 854,
         "188.114.97.12" to 939,
         "188.114.96.191" to 859,
-        "8.39.125.4" to 854,
         "188.114.97.170" to 854,
         "8.39.125.1" to 500,
         "188.114.97.1" to 894,
-        "8.39.125.10" to 894,
         "8.39.125.2" to 894,
         "188.114.97.66" to 880,
-        "162.159.192.8" to 500,
         "188.114.96.2" to 854,
         "188.114.96.20" to 908,
         "188.114.96.3" to 878,
@@ -33,16 +33,29 @@ object MihomoConfigBuilder {
         "8.35.211.4" to 939,
     )
 
-    // Single active WireGuard peer per session (rotates cleanly across all 24 endpoints via controller):
-    // 1) Eliminates WireGuard roaming conflicts where parallel url-test peers steal active video packets on Cloudflare ARN
-    // 2) Eliminates background url-test wakeups & cuts idle CPU/battery by ~10x
+    // Single active WireGuard peer per session (eliminates roaming conflicts & background url-test drain).
     const val ACTIVE_WINDOW_SIZE = 1
     const val LOCAL_TUN_MTU = 9000
+    // Keep mobile CGNAT UDP mappings alive across 30-60s carrier timeouts while keeping single-peer sleep ultra-light.
+    const val AWG_KEEPALIVE_SECONDS = 25
 
-    val MASQUE_ENDPOINTS: List<Pair<String, Int>> = listOf(
+    // Live-verified MASQUE ingress pools:
+    // - H2 (TCP:443): 162.159.198.2:443 verified live (162.159.198.1 returns TLS handshake failure on H2!)
+    // - H3 (QUIC UDP:443): both 162.159.198.2 and 162.159.198.1 verified live
+    val MASQUE_H2_ENDPOINTS: List<Pair<String, Int>> = listOf(
+        "162.159.198.2" to 443,
+    )
+    val MASQUE_H3_ENDPOINTS: List<Pair<String, Int>> = listOf(
         "162.159.198.2" to 443,
         "162.159.198.1" to 443,
     )
+    val MASQUE_SNIS: List<String> = listOf(
+        "www.apple.com",
+        "ya.ru",
+    )
+
+    // Backwards-compatible alias for unit tests
+    val MASQUE_ENDPOINTS: List<Pair<String, Int>> = MASQUE_H2_ENDPOINTS
 
     const val LOCAL_SOCKS_PORT = 10880
 
@@ -55,162 +68,48 @@ object MihomoConfigBuilder {
         "ozon.ru", "wildberries.ru", "wb.ru", "avito.ru", "mail.ru", "rutube.ru",
     )
 
-    fun buildYaml(
-        account: WarpAccount,
-        settings: PryWarpSettings,
-        domainDb: DomainDatabase,
-        tunFd: Int,
-        activeProfile: AwgProfile,
-        endpointOffset: Int = 0,
-        quarantinedEndpoints: Set<String> = emptySet(),
-        masqueAccount: MasqueAccount? = null,
-        systemDnsServers: List<String> = emptyList(),
-    ): String {
-        val sb = StringBuilder(16_384)
-        // Optimal WireGuard outer MTU 1280 (zero UDP fragmentation on Wi-Fi/LTE; 141.7 Mbps verified)
-        val wgMtu = 1280
-        val profile = if (activeProfile == AwgProfile.AUTO) AwgProfile.TURBO else activeProfile
-
-        sb.appendLine("mixed-port: $LOCAL_SOCKS_PORT")
-        sb.appendLine("bind-address: 127.0.0.1")
-        sb.appendLine("allow-lan: false")
-        sb.appendLine("mode: rule")
-        sb.appendLine("log-level: error")
-        // Enable IPv6 inside Mihomo (WARP exit uses Cloudflare IPv6 backbone just like PC PryWarp),
-        // while local Android TUN remains safe IPv4-only so carrier IPv6 glitches never happen.
-        sb.appendLine("ipv6: true")
-        sb.appendLine("find-process-mode: always")
-        sb.appendLine("tcp-concurrent: true")
-        sb.appendLine("keep-alive-interval: 30")
-        sb.appendLine("keep-alive-idle: 120")
-        sb.appendLine()
-
-        // Precompute user-selected active domains so fake-ip-filter never skips anything explicitly routed via WARP
-        val activeRuleDomains = settings.customRules
-            .filter { it.enabled }
-            .map { it.domain.lowercase() }
-            .toSet()
-
-        // Build resilient DNS list for DIRECT traffic:
-        // 1) Phone's actual Wi-Fi / cellular carrier DNS first (fast & always allowed by ISP)
-        // 2) Public Russian & global UDP DNS (77.88.8.8, 77.88.8.1, 1.1.1.1, 8.8.8.8)
-        // 3) Yandex DoH over HTTPS:443 (works even if carrier/router blocks external UDP:53!)
-        val cleanSystemDns = systemDnsServers
-            .map { it.trim() }
-            .filter { ip ->
-                ip.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")) &&
-                    !ip.startsWith("127.") &&
-                    !ip.startsWith("198.18.") &&
-                    !ip.startsWith("0.")
-            }
-            .distinct()
-            .take(3)
-        val bootstrapDns = (cleanSystemDns + listOf("77.88.8.8", "77.88.8.1", "8.8.8.8")).distinct()
-        val directNameservers = (
-            cleanSystemDns +
-                listOf(
-                    "77.88.8.8",
-                    "77.88.8.1",
-                    "https://common.dot.dns.yandex.net/dns-query",
-                    "8.8.8.8",
-                )
-            ).distinct()
-
-        // DNS with FakeIP so routed domains resolve instantly by hostname,
-        // while VK/banks/local services get real IPs in Selected mode and never drop on toggle.
-        sb.appendLine("dns:")
-        sb.appendLine("  enable: true")
-        sb.appendLine("  ipv6: false")
-        sb.appendLine("  listen: 127.0.0.1:10853")
-        sb.appendLine("  enhanced-mode: fake-ip")
-        sb.appendLine("  fake-ip-range: 198.18.0.1/16")
-        sb.appendLine("  use-hosts: false")
-        sb.appendLine("  respect-rules: false")
-        sb.appendLine("  fake-ip-filter:")
-        sb.appendLine("    - \"+.lan\"")
-        sb.appendLine("    - \"+.local\"")
-        sb.appendLine("    - \"localhost.ptlogin2.qq.com\"")
-        sb.appendLine("    - \"+.msftconnecttest.com\"")
-        sb.appendLine("    - \"+.msftncsi.com\"")
-        sb.appendLine("    - \"connectivitycheck.gstatic.com\"")
-        sb.appendLine("    - \"connectivitycheck.android.com\"")
-        sb.appendLine("    - \"clients3.google.com\"")
-        sb.appendLine("    - \"time.*.com\"")
-        sb.appendLine("    - \"time.*.gov\"")
-        sb.appendLine("    - \"ntp.*.com\"")
-        sb.appendLine("    - \"+.ntp.org.cn\"")
-        sb.appendLine("    - \"+.stun.*.*\"")
-        sb.appendLine("    - \"+.stun.*.*.*\"")
-        if (!settings.routeAllSites) {
-            for (dom in DIRECT_REAL_IP_DOMAINS) {
-                if (dom !in activeRuleDomains) {
-                    sb.appendLine("    - \"+.$dom\"")
-                }
-            }
+    private fun sanitizeDnsServer(raw: String): String? {
+        val s = raw.trim()
+        if (s.isBlank()) return null
+        if (s.startsWith("https://", ignoreCase = true) || s.startsWith("tls://", ignoreCase = true)) {
+            if (s.contains('\n') || s.contains('\r') || s.contains('"') || s.contains('\'')) return null
+            return s
         }
-        sb.appendLine("  default-nameserver:")
-        for (ns in bootstrapDns) {
-            sb.appendLine("    - $ns")
+        if (s.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}(:\\d{1,5})?$")) &&
+            !s.startsWith("127.") &&
+            !s.startsWith("198.18.") &&
+            !s.startsWith("0.")
+        ) {
+            return s
         }
-        sb.appendLine("  proxy-server-nameserver:")
-        for (ns in bootstrapDns) {
-            sb.appendLine("    - $ns")
-        }
-        sb.appendLine("  nameserver:")
-        for (ns in directNameservers) {
-            sb.appendLine("    - $ns")
-        }
-        sb.appendLine()
+        return null
+    }
 
-        // TLS / HTTP / QUIC SNI sniffer catches apps that bypass system DNS (DoH / hardcoded IP)
-        sb.appendLine("sniffer:")
-        sb.appendLine("  enable: true")
-        sb.appendLine("  force-dns-mapping: true")
-        sb.appendLine("  parse-pure-ip: true")
-        sb.appendLine("  sniff:")
-        sb.appendLine("    HTTP:")
-        sb.appendLine("      ports: [80, 8080-8880]")
-        sb.appendLine("      override-destination: true")
-        sb.appendLine("    TLS:")
-        sb.appendLine("      ports: [443, 8443]")
-        sb.appendLine("    QUIC:")
-        sb.appendLine("      ports: [443, 8443]")
-        sb.appendLine()
-
-        // Native Android VpnService TUN FD: mipstack + BBR + local MTU 9000 + IPv4/IPv6 capture
-        // (7x fewer TUN syscalls, much lower CPU/battery than gVisor, zero IPv6 leaks)
-        sb.appendLine("tun:")
-        sb.appendLine("  enable: true")
-        sb.appendLine("  stack: mips")
-        sb.appendLine("  congestion-controller: bbr")
-        sb.appendLine("  file-descriptor: $tunFd")
-        sb.appendLine("  mtu: $LOCAL_TUN_MTU")
-        sb.appendLine("  inet4-address:")
-        sb.appendLine("    - 198.18.0.1/30")
-        sb.appendLine("  inet6-address:")
-        sb.appendLine("    - fdfe:dcba:9876::1/126")
-        sb.appendLine("  auto-route: false")
-        sb.appendLine("  auto-detect-interface: false")
-        sb.appendLine("  strict-route: false")
-        sb.appendLine("  dns-hijack:")
-        sb.appendLine("    - any:53")
-        sb.appendLine("    - tcp://any:53")
-        sb.appendLine()
-
-        // Proxies: single clean active peer (either MASQUE HTTP/2 or 1 verified AWG node from the 24-node pool)
-        // Zero concurrent multi-peer roaming collisions and zero background url-test battery drain!
-        sb.appendLine("proxies:")
+    private fun appendSingleProxySection(
+        sb: StringBuilder,
+        account: WarpAccount?,
+        masqueAccount: MasqueAccount?,
+        profile: AwgProfile,
+        endpointOffset: Int,
+        quarantinedEndpoints: Set<String>,
+        wgMtu: Int,
+    ): List<String> {
         val proxyNames = mutableListOf<String>()
-        if (profile.isMasque && masqueAccount != null) {
-            val (srv, port) = MASQUE_ENDPOINTS[Math.floorMod(endpointOffset, MASQUE_ENDPOINTS.size)]
-            val pname = "WARP-H2-$srv:$port"
+        if (profile.isMasque) {
+            requireNotNull(masqueAccount) { "MASQUE account required for ${profile.key}" }
+            val isH3 = profile.masqueNetwork == "h3"
+            val pool = if (isH3) MASQUE_H3_ENDPOINTS else MASQUE_H2_ENDPOINTS
+            val (srv, port) = pool[Math.floorMod(endpointOffset, pool.size)]
+            val sni = MASQUE_SNIS[Math.floorMod(endpointOffset, MASQUE_SNIS.size)]
+            val tag = if (isH3) "WARP-H3" else "WARP-H2"
+            val pname = "$tag-$srv:$port"
             proxyNames.add(pname)
             sb.appendLine("  - name: \"$pname\"")
             sb.appendLine("    type: masque")
             sb.appendLine("    server: $srv")
             sb.appendLine("    port: $port")
-            sb.appendLine("    network: h2")
-            sb.appendLine("    sni: www.apple.com")
+            sb.appendLine("    network: ${profile.masqueNetwork}")
+            sb.appendLine("    sni: $sni")
             sb.appendLine("    private-key: \"${masqueAccount.privateKey}\"")
             sb.appendLine("    public-key: \"${masqueAccount.peerPublicKey}\"")
             sb.appendLine("    ip: ${masqueAccount.ip4}")
@@ -222,9 +121,11 @@ object MihomoConfigBuilder {
             }
             sb.appendLine("    udp: true")
             sb.appendLine("    mtu: $wgMtu")
+            // Keep default gVisor stack on MASQUE (avoids upstream mihomo #3325 long-stream stall on MIPS)
             sb.appendLine("    remote-dns-resolve: true")
             sb.appendLine("    dns: [1.1.1.1, 1.0.0.1]")
         } else {
+            requireNotNull(account) { "WARP WireGuard account required for ${profile.key}" }
             val n = AWG_ENDPOINTS.size
             val rotated = List(n) { i -> AWG_ENDPOINTS[Math.floorMod(endpointOffset + i, n)] }
             val filtered = rotated.filterNot { (srv, port) -> "$srv:$port" in quarantinedEndpoints }
@@ -239,7 +140,6 @@ object MihomoConfigBuilder {
                 sb.appendLine("    port: $port")
                 sb.appendLine("    ip: ${account.ip4}")
                 if (account.ip6.isNotBlank()) {
-                    // Inside encrypted WARP tunnel, Cloudflare IPv6 egress is faster & less throttled on video
                     sb.appendLine("    ipv6: ${account.ip6}")
                     sb.appendLine("    ip-version: ipv6-prefer")
                 } else {
@@ -250,8 +150,7 @@ object MihomoConfigBuilder {
                 sb.appendLine("    reserved: $reservedStr")
                 sb.appendLine("    udp: true")
                 sb.appendLine("    mtu: $wgMtu")
-                // Zero idle keepalive: WireGuard sleeps at 0% CPU overnight and handshakes in ~50ms on demand!
-                sb.appendLine("    persistent-keepalive: 0")
+                sb.appendLine("    persistent-keepalive: $AWG_KEEPALIVE_SECONDS")
                 sb.appendLine("    remote-dns-resolve: true")
                 sb.appendLine("    dns: [1.1.1.1, 1.0.0.1]")
                 sb.appendLine("    ip-stack:")
@@ -275,10 +174,226 @@ object MihomoConfigBuilder {
                 }
             }
         }
+        return proxyNames
+    }
+
+    /**
+     * Builds a lightweight proxy-only YAML (NO TUN!) for zero-disruption background probing
+     * via Prywarpcore.probeProxyYamlJson() so active connections never drop during failover or AWG recovery.
+     */
+    fun buildCandidateProbeYaml(
+        account: WarpAccount?,
+        masqueAccount: MasqueAccount?,
+        profile: AwgProfile,
+        endpointOffset: Int = 0,
+        quarantinedEndpoints: Set<String> = emptySet(),
+    ): String {
+        val sb = StringBuilder(2048)
+        val effProfile = if (profile == AwgProfile.AUTO) AwgProfile.TURBO else profile
+        sb.appendLine("mixed-port: 0")
+        sb.appendLine("allow-lan: false")
+        sb.appendLine("mode: rule")
+        sb.appendLine("log-level: silent")
+        sb.appendLine("ipv6: true")
+        sb.appendLine("proxies:")
+        val proxyNames = appendSingleProxySection(
+            sb = sb,
+            account = account,
+            masqueAccount = masqueAccount,
+            profile = effProfile,
+            endpointOffset = endpointOffset,
+            quarantinedEndpoints = quarantinedEndpoints,
+            wgMtu = 1280,
+        )
+        sb.appendLine("proxy-groups:")
+        sb.appendLine("  - name: WARP")
+        sb.appendLine("    type: select")
+        sb.appendLine("    proxies:")
+        for (pname in proxyNames) {
+            sb.appendLine("      - \"$pname\"")
+        }
+        sb.appendLine("rules:")
+        sb.appendLine("  - MATCH,WARP")
+        return sb.toString()
+    }
+
+    fun buildYaml(
+        account: WarpAccount?,
+        settings: PryWarpSettings,
+        domainDb: DomainDatabase,
+        tunFd: Int,
+        activeProfile: AwgProfile,
+        endpointOffset: Int = 0,
+        quarantinedEndpoints: Set<String> = emptySet(),
+        masqueAccount: MasqueAccount? = null,
+        systemDnsServers: List<String> = emptyList(),
+        resolvedAiDnsUrl: String = "",
+        dnsOnlyMode: Boolean = false,
+    ): String {
+        val sb = StringBuilder(16_384)
+        val wgMtu = 1280
+        val profile = if (activeProfile == AwgProfile.AUTO) AwgProfile.TURBO else activeProfile
+        val cleanAiDns = sanitizeDnsServer(resolvedAiDnsUrl)
+
+        sb.appendLine("mixed-port: $LOCAL_SOCKS_PORT")
+        sb.appendLine("bind-address: 127.0.0.1")
+        sb.appendLine("allow-lan: false")
+        sb.appendLine("mode: rule")
+        sb.appendLine("log-level: error")
+        sb.appendLine("ipv6: true")
+        sb.appendLine("find-process-mode: always")
+        sb.appendLine("tcp-concurrent: true")
+        sb.appendLine("keep-alive-interval: 30")
+        sb.appendLine("keep-alive-idle: 120")
         sb.appendLine()
 
-        // Direct select group pointing to the single active peer (zero background url-test battery drain,
-        // zero roaming clashes; PryWarpVpnService handles speed/media probing, quarantine & failover).
+        // Precompute user-selected active domains so fake-ip-filter & AI DNS respect explicit WARP rules
+        val activeRuleDomains = settings.customRules
+            .filter { it.enabled }
+            .map { it.domain.lowercase() }
+            .toSet()
+
+        // Active AI DNS domains (only those NOT explicitly forced into WARP when WARP is running)
+        val aiDnsDomains: List<String> = if (cleanAiDns != null && settings.aiDnsEnabledServices.isNotEmpty()) {
+            val allAi = AiDnsCatalog.domainsForIds(settings.aiDnsEnabledServices)
+            if (dnsOnlyMode || !settings.routeAllSites) {
+                allAi.filter { dom -> dnsOnlyMode || dom !in activeRuleDomains }
+            } else {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+
+        // Clean active-network DIRECT DNS (prefer active physical network DNS + Yandex DoH fallback,
+        // avoiding chaotic cross-interface NXDOMAIN races)
+        val cleanSystemDns = systemDnsServers
+            .map { it.trim() }
+            .filter { ip ->
+                ip.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")) &&
+                    !ip.startsWith("127.") &&
+                    !ip.startsWith("198.18.") &&
+                    !ip.startsWith("0.")
+            }
+            .distinct()
+            .take(2)
+        val bootstrapDns = (cleanSystemDns + listOf("77.88.8.8", "8.8.8.8")).distinct()
+        val directNameservers = if (cleanSystemDns.isNotEmpty()) {
+            (cleanSystemDns + listOf("https://common.dot.dns.yandex.net/dns-query")).distinct()
+        } else {
+            listOf("77.88.8.8", "https://common.dot.dns.yandex.net/dns-query")
+        }
+
+        // DNS with FakeIP + targeted AI SmartDNS nameserver-policy
+        sb.appendLine("dns:")
+        sb.appendLine("  enable: true")
+        sb.appendLine("  ipv6: false")
+        sb.appendLine("  listen: 127.0.0.1:10853")
+        sb.appendLine("  enhanced-mode: fake-ip")
+        sb.appendLine("  fake-ip-range: 198.18.0.1/16")
+        sb.appendLine("  use-hosts: false")
+        sb.appendLine("  respect-rules: false")
+        sb.appendLine("  fake-ip-filter:")
+        sb.appendLine("    - \"+.lan\"")
+        sb.appendLine("    - \"+.local\"")
+        sb.appendLine("    - \"localhost.ptlogin2.qq.com\"")
+        sb.appendLine("    - \"+.msftconnecttest.com\"")
+        sb.appendLine("    - \"+.msftncsi.com\"")
+        sb.appendLine("    - \"connectivitycheck.gstatic.com\"")
+        sb.appendLine("    - \"connectivitycheck.android.com\"")
+        sb.appendLine("    - \"clients3.google.com\"")
+        sb.appendLine("    - \"time.*.com\"")
+        sb.appendLine("    - \"time.*.gov\"")
+        sb.appendLine("    - \"ntp.*.com\"")
+        sb.appendLine("    - \"+.ntp.org.cn\"")
+        sb.appendLine("    - \"+.stun.*.*\"")
+        sb.appendLine("    - \"+.stun.*.*.*\"")
+        if (dnsOnlyMode || !settings.routeAllSites) {
+            for (dom in DIRECT_REAL_IP_DOMAINS) {
+                if (dnsOnlyMode || dom !in activeRuleDomains) {
+                    sb.appendLine("    - \"+.$dom\"")
+                }
+            }
+        }
+        // AI DNS domains resolve to real SmartDNS IPs directly (bypassing FakeIP)
+        for (dom in aiDnsDomains) {
+            sb.appendLine("    - \"+.$dom\"")
+        }
+        sb.appendLine("  default-nameserver:")
+        for (ns in bootstrapDns) {
+            sb.appendLine("    - $ns")
+        }
+        sb.appendLine("  proxy-server-nameserver:")
+        for (ns in bootstrapDns) {
+            sb.appendLine("    - $ns")
+        }
+        sb.appendLine("  nameserver:")
+        for (ns in directNameservers) {
+            sb.appendLine("    - $ns")
+        }
+        if (cleanAiDns != null && aiDnsDomains.isNotEmpty()) {
+            sb.appendLine("  nameserver-policy:")
+            for (dom in aiDnsDomains) {
+                sb.appendLine("    \"+.$dom\":")
+                sb.appendLine("      - \"$cleanAiDns\"")
+            }
+        }
+        sb.appendLine()
+
+        // TLS / HTTP / QUIC SNI sniffer catches apps that bypass system DNS
+        sb.appendLine("sniffer:")
+        sb.appendLine("  enable: true")
+        sb.appendLine("  force-dns-mapping: true")
+        sb.appendLine("  parse-pure-ip: true")
+        sb.appendLine("  sniff:")
+        sb.appendLine("    HTTP:")
+        sb.appendLine("      ports: [80, 8080-8880]")
+        sb.appendLine("      override-destination: true")
+        sb.appendLine("    TLS:")
+        sb.appendLine("      ports: [443, 8443]")
+        sb.appendLine("    QUIC:")
+        sb.appendLine("      ports: [443, 8443]")
+        sb.appendLine()
+
+        // Native Android VpnService TUN FD: mipstack + BBR + local MTU 9000 + IPv4/IPv6 capture
+        sb.appendLine("tun:")
+        sb.appendLine("  enable: true")
+        sb.appendLine("  stack: mips")
+        sb.appendLine("  congestion-controller: bbr")
+        sb.appendLine("  file-descriptor: $tunFd")
+        sb.appendLine("  mtu: $LOCAL_TUN_MTU")
+        sb.appendLine("  inet4-address:")
+        sb.appendLine("    - 198.18.0.1/30")
+        sb.appendLine("  inet6-address:")
+        sb.appendLine("    - fdfe:dcba:9876::1/126")
+        sb.appendLine("  auto-route: false")
+        sb.appendLine("  auto-detect-interface: false")
+        sb.appendLine("  strict-route: false")
+        sb.appendLine("  dns-hijack:")
+        sb.appendLine("    - any:53")
+        sb.appendLine("    - tcp://any:53")
+        sb.appendLine()
+
+        if (dnsOnlyMode) {
+            // Pure Smart AI DNS Switcher mode: zero WARP overhead, all traffic DIRECT with SmartDNS resolution!
+            sb.appendLine("rules:")
+            sb.appendLine("  - MATCH,DIRECT")
+            return sb.toString()
+        }
+
+        // Proxies: single clean active peer (AWG or MASQUE H3/H2)
+        sb.appendLine("proxies:")
+        val proxyNames = appendSingleProxySection(
+            sb = sb,
+            account = account,
+            masqueAccount = masqueAccount,
+            profile = profile,
+            endpointOffset = endpointOffset,
+            quarantinedEndpoints = quarantinedEndpoints,
+            wgMtu = wgMtu,
+        )
+        sb.appendLine()
+
         sb.appendLine("proxy-groups:")
         sb.appendLine("  - name: WARP")
         sb.appendLine("    type: select")
@@ -305,7 +420,6 @@ object MihomoConfigBuilder {
 
         // Routing rules
         sb.appendLine("rules:")
-        // 1. Local & private addresses always DIRECT
         sb.appendLine("  - DOMAIN-SUFFIX,local,DIRECT")
         sb.appendLine("  - DOMAIN-SUFFIX,lan,DIRECT")
         sb.appendLine("  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve")
@@ -314,16 +428,8 @@ object MihomoConfigBuilder {
         sb.appendLine("  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve")
         sb.appendLine("  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve")
         sb.appendLine("  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve")
-        // Never re-tunnel Cloudflare WARP endpoints
-        sb.appendLine("  - IP-CIDR,162.159.192.0/20,DIRECT,no-resolve")
-        sb.appendLine("  - IP-CIDR,188.114.96.0/22,DIRECT,no-resolve")
-        sb.appendLine("  - IP-CIDR,8.6.112.0/24,DIRECT,no-resolve")
-        sb.appendLine("  - IP-CIDR,8.34.70.0/24,DIRECT,no-resolve")
-        sb.appendLine("  - IP-CIDR,8.35.211.0/24,DIRECT,no-resolve")
-        sb.appendLine("  - IP-CIDR,8.39.125.0/24,DIRECT,no-resolve")
 
-        // Force video streams off QUIC (UDP:443) onto fast HTTP/2 TCP + BBR whether enabled via Sites OR Apps tab,
-        // preventing UDP-in-UDP double-encapsulation stalls while keeping voice UDP intact.
+        // Force video streams off QUIC (UDP:443) onto fast HTTP/2 TCP + BBR
         if (settings.routeAllSites || hasYoutube || hasYoutubeApp) {
             sb.appendLine("  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,googlevideo.com)),REJECT")
             sb.appendLine("  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,youtube.com)),REJECT")
@@ -340,7 +446,7 @@ object MihomoConfigBuilder {
             return sb.toString()
         }
 
-        // 2. Per-App FORCE_WARP rules (via Android ConnectivityManager UID lookup)
+        // Per-App FORCE_WARP rules
         val forceWarpPackages = linkedSetOf<String>()
         for ((pkg, mode) in settings.appModes) {
             if (mode == AppRouteMode.FORCE_WARP) {
@@ -364,7 +470,7 @@ object MihomoConfigBuilder {
             sb.appendLine("  - PROCESS-NAME,$pkg,WARP")
         }
 
-        // 3. Domain & IP rules from user-selected rules & app companion domains
+        // Domain & IP rules
         val seenRules = HashSet<String>()
         fun addDomainEntry(raw: String, forceExact: Boolean = false) {
             val isExact = forceExact || raw.startsWith("=")
@@ -397,7 +503,6 @@ object MihomoConfigBuilder {
             }
         }
 
-        // Auto-attach companion API domains for user-selected FORCE_WARP apps (e.g., Gemini, ChatGPT, Claude)
         for ((pkg, mode) in settings.appModes) {
             if (mode == AppRouteMode.FORCE_WARP) {
                 for (d in domainDb.getCompanionDomainsForPackage(pkg)) {
@@ -414,7 +519,6 @@ object MihomoConfigBuilder {
             }
         }
 
-        // Everything else goes DIRECT
         sb.appendLine("  - MATCH,DIRECT")
         return sb.toString()
     }
