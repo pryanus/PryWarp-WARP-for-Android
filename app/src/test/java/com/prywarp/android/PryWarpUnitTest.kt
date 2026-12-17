@@ -92,9 +92,9 @@ class PryWarpUnitTest {
         assertTrue(defaults.autoUpdateCheck)
         assertEquals(AwgProfile.AUTO, defaults.awgProfile)
 
-        // Clean recommended list (25 popular clean services — no restricted sites; user can add any domain manually):
+        // Clean recommended list (24 popular clean services — no restricted sites; user can add any domain manually):
         val recs = DomainDatabase.RECOMMENDED_SERVICES.map { it.domain }
-        assertEquals(25, recs.size)
+        assertEquals(24, recs.size)
         assertEquals("chatgpt.com", recs[0])
         assertEquals("twitch.tv", recs[1])
         assertEquals("spotify.com", recs[2])
@@ -103,6 +103,7 @@ class PryWarpUnitTest {
         assertFalse(recs.contains("telegram.org"))
         assertFalse(recs.contains("youtube.com"))
         assertFalse(recs.contains("discord.com"))
+        assertFalse(recs.contains("soundcloud.com"))
 
         assertTrue(DomainDatabase.DISCORD_DOMAINS.contains("discord.com"))
         assertTrue(DomainDatabase.SPOTIFY_DOMAINS.contains("spotify.com"))
@@ -141,6 +142,8 @@ class PryWarpUnitTest {
         assertTrue(AiDnsCatalog.DEFAULT_ENABLED_IDS.contains("chatgpt"))
         assertTrue(AiDnsCatalog.DEFAULT_ENABLED_IDS.contains("gemini"))
         assertTrue(AiDnsCatalog.DEFAULT_ENABLED_IDS.contains("claude"))
+        assertFalse(AiDnsCatalog.SERVICES.any { it.id == "grok" })
+        assertFalse(AiDnsCatalog.DEFAULT_ENABLED_IDS.contains("grok"))
     }
 
     @Test

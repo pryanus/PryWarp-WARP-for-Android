@@ -287,14 +287,13 @@ class DomainDatabase(context: Context) {
         data class RecommendedService(val label: String, val domain: String)
 
         // First 4 visible immediately on the main screen: ChatGPT, Twitch, Spotify, Gemini;
-        // followed by 21 more clean popular services with built-in CDN bundles (no restricted sites).
+        // followed by 20 more clean popular services with built-in CDN bundles (no restricted sites).
         val RECOMMENDED_SERVICES = listOf(
             RecommendedService("ChatGPT", "chatgpt.com"),
             RecommendedService("Twitch", "twitch.tv"),
             RecommendedService("Spotify", "spotify.com"),
             RecommendedService("Gemini", "gemini.google.com"),
             RecommendedService("Claude", "claude.ai"),
-            RecommendedService("SoundCloud", "soundcloud.com"),
             RecommendedService("Pinterest", "pinterest.com"),
             RecommendedService("Reddit", "reddit.com"),
             RecommendedService("Netflix", "netflix.com"),

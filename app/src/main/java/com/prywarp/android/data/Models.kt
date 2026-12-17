@@ -51,7 +51,7 @@ enum class AiDnsProvider(
 ) {
     OFF("off", "Выключен", "", "Обычный системный DNS"),
     AUTO("auto", "Авто (лучший живой)", "", "3-этапная проверка DoH + TLS, автоподбор самого быстрого"),
-    COMSS("comss", "Comss DNS", "https://dns.comss.one/dns-query", "ChatGPT, Gemini, Claude, Grok, Perplexity, Spotify"),
+    COMSS("comss", "Comss DNS", "https://dns.comss.one/dns-query", "ChatGPT, Gemini, Claude, Perplexity, Spotify"),
     ZAPRET("zapret", "Zapret DNS", "https://dns.zapret.moe/dns-query", "DoH SNI-прокси для AI и зарубежных сервисов"),
     MALW("malw", "MALW DNS", "https://dns.malw.link/dns-query", "HTTP/2 DoH-резолвер для AI-сервисов"),
     XBOX("xbox", "Xbox DNS", "https://xbox-dns.ru/dns-query", "Быстрый SmartDNS для ChatGPT, Spotify, Perplexity"),
@@ -114,13 +114,6 @@ object AiDnsCatalog {
             name = "Claude (Anthropic)",
             summary = "claude.ai · anthropic.com",
             domains = listOf("claude.ai", "anthropic.com"),
-            defaultEnabled = true,
-        ),
-        AiDnsServiceDef(
-            id = "grok",
-            name = "Grok (xAI)",
-            summary = "grok.com · x.ai",
-            domains = listOf("grok.com", "x.ai"),
             defaultEnabled = true,
         ),
         AiDnsServiceDef(
