@@ -144,6 +144,18 @@ class PryWarpUnitTest {
         assertTrue(AiDnsCatalog.DEFAULT_ENABLED_IDS.contains("claude"))
         assertFalse(AiDnsCatalog.SERVICES.any { it.id == "grok" })
         assertFalse(AiDnsCatalog.DEFAULT_ENABLED_IDS.contains("grok"))
+        // All 12 built-in AI DNS / SNI-proxy providers synced with dns-switcher-ai-plus
+        val builtinProviders = AiDnsProvider.entries.filter {
+            it != AiDnsProvider.OFF && it != AiDnsProvider.AUTO && it != AiDnsProvider.CUSTOM
+        }
+        assertEquals(12, builtinProviders.size)
+        assertEquals("https://dns.geodema.love/dns-query", AiDnsProvider.GEODEMA.url)
+        assertEquals("https://free.pereval.top/dns-query", AiDnsProvider.PEREVAL.url)
+        assertEquals("https://dns.magicdns.ru/dns-query", AiDnsProvider.MAGIC.url)
+        assertEquals("31.31.207.68", AiDnsProvider.WEBSHIFT.url)
+        assertTrue(AiDnsProvider.GEOHIDE_RU.url.startsWith("sni://"))
+        assertTrue(AiDnsProvider.GEOHIDE_EU.url.startsWith("sni://"))
+        assertTrue(AiDnsProvider.GEOHIDE_US.url.startsWith("sni://"))
     }
 
     @Test

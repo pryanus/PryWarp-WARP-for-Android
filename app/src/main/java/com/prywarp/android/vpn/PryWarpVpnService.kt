@@ -575,7 +575,7 @@ class PryWarpVpnService : VpnService() {
                 if (custom.isNotBlank()) "Свой DNS" to custom else "" to ""
             }
             AiDnsProvider.AUTO -> {
-                val raw = runCatching { Prywarpcore.probeAiDnsJson(settings.aiDnsCustomUrl, 5_000L) }.getOrNull()
+                val raw = runCatching { Prywarpcore.probeAiDnsJson(settings.aiDnsCustomUrl, 6_500L) }.getOrNull()
                 if (!raw.isNullOrBlank()) {
                     val parsed = parseAiDnsProbeResults(raw)
                     if (parsed.isNotEmpty()) {
@@ -599,7 +599,12 @@ class PryWarpVpnService : VpnService() {
                     AiDnsProvider.COMSS.title to AiDnsProvider.COMSS.url
                 }
             }
-            else -> settings.aiDnsProvider.title to settings.aiDnsProvider.url
+            else -> {
+                val liveUrl = repo.aiDnsProbeResults.value
+                    .firstOrNull { it.id == settings.aiDnsProvider.key && it.okCount > 0 && it.url.isNotBlank() }
+                    ?.url
+                settings.aiDnsProvider.title to (liveUrl ?: settings.aiDnsProvider.url)
+            }
         }
     }
 

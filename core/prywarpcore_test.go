@@ -972,3 +972,81 @@ rules:
 		t.Fatalf("expected Grade A from zero-disruption probe, got %s", raw)
 	}
 }
+
+func TestGeoHideHostsYamlValidationAndLiveAiDnsProbe(t *testing.T) {
+	hostsYaml := `mixed-port: 0
+mode: rule
+log-level: silent
+hosts:
+  '+.chatgpt.com': 193.233.112.68
+  '+.openai.com': 193.233.112.68
+  '+.claude.ai': 193.233.112.68
+dns:
+  enable: true
+  ipv6: false
+  listen: 127.0.0.1:10853
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  use-hosts: true
+  respect-rules: false
+  fake-ip-filter:
+    - "+.chatgpt.com"
+    - "+.openai.com"
+    - "+.claude.ai"
+  default-nameserver:
+    - 77.88.8.8
+  nameserver:
+    - 77.88.8.8
+rules:
+  - MATCH,DIRECT
+`
+	if err := ValidateConfigYaml(hostsYaml); err != nil {
+		t.Fatalf("GeoHide hosts YAML invalid in mihomo: %v", err)
+	}
+
+	udpDnsYaml := `mixed-port: 0
+mode: rule
+log-level: silent
+dns:
+  enable: true
+  ipv6: false
+  listen: 127.0.0.1:10853
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  use-hosts: false
+  respect-rules: false
+  default-nameserver:
+    - 77.88.8.8
+  nameserver:
+    - 77.88.8.8
+  nameserver-policy:
+    "+.chatgpt.com":
+      - "31.31.207.68"
+    "+.claude.ai":
+      - "https://dns.geodema.love/dns-query"
+rules:
+  - MATCH,DIRECT
+`
+	if err := ValidateConfigYaml(udpDnsYaml); err != nil {
+		t.Fatalf("WebShift/Geodema nameserver-policy YAML invalid in mihomo: %v", err)
+	}
+
+	raw := ProbeAiDnsJson("", 6500)
+	var resp struct {
+		OK        bool                  `json:"ok"`
+		BestID    string                `json:"bestId"`
+		BestURL   string                `json:"bestUrl"`
+		Providers []aiDnsProviderResult `json:"providers"`
+	}
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		t.Fatalf("unmarshal ProbeAiDnsJson: %v", err)
+	}
+	if len(resp.Providers) != 12 {
+		t.Fatalf("expected 12 built-in providers, got %d", len(resp.Providers))
+	}
+	t.Logf("BEST AI DNS: ok=%v id=%s url=%s", resp.OK, resp.BestID, resp.BestURL)
+	for _, p := range resp.Providers {
+		t.Logf("  %-12s %-14s %-7s %d/%d %4dms  url=%-42s detail=%s",
+			p.ID, p.Name, p.Status, p.OkCount, p.Total, p.LatencyMs, p.URL, p.Detail)
+	}
+}

@@ -18,17 +18,58 @@ import (
 )
 
 type aiDnsProviderSpec struct {
-	ID   string
-	Name string
-	URL  string
+	ID          string
+	Name        string
+	URL         string
+	FallbackURL string
+	SniIPs      []string
 }
 
 var builtinAiDnsProviders = []aiDnsProviderSpec{
+	{ID: "geodema", Name: "Geodema DNS", URL: "https://dns.geodema.love/dns-query"},
+	{ID: "pereval", Name: "Перевал DNS", URL: "https://free.pereval.top/dns-query", FallbackURL: "https://pereval.portbuddy.tech/dns-query"},
+	{ID: "magic", Name: "MagicDNS", URL: "https://dns.magicdns.ru/dns-query"},
 	{ID: "comss", Name: "Comss DNS", URL: "https://dns.comss.one/dns-query"},
 	{ID: "zapret", Name: "Zapret DNS", URL: "https://dns.zapret.moe/dns-query"},
 	{ID: "malw", Name: "MALW DNS", URL: "https://dns.malw.link/dns-query"},
+	{ID: "webshift", Name: "WebShift DNS", URL: "31.31.207.68"},
 	{ID: "xbox", Name: "Xbox DNS", URL: "https://xbox-dns.ru/dns-query"},
 	{ID: "dns_ai", Name: "DNS-AI", URL: "https://dns.dns-ai.ru/dns-query"},
+	{
+		ID:   "geohide_ru",
+		Name: "GeoHide (RU)",
+		URL:  "sni://193.233.112.68",
+		SniIPs: []string{
+			"193.233.112.68",
+			"193.233.112.67",
+			"159.194.200.33",
+			"37.230.192.51",
+			"46.8.158.6",
+		},
+	},
+	{
+		ID:   "geohide_eu",
+		Name: "GeoHide (EU)",
+		URL:  "sni://5.175.161.40",
+		SniIPs: []string{
+			"5.175.161.40",
+			"5.175.161.3",
+			"143.20.64.192",
+			"45.13.237.213",
+			"31.25.239.132",
+		},
+	},
+	{
+		ID:   "geohide_us",
+		Name: "GeoHide (US)",
+		URL:  "sni://192.255.159.240",
+		SniIPs: []string{
+			"192.255.159.240",
+			"192.255.159.241",
+			"192.3.233.253",
+			"107.175.76.134",
+		},
+	},
 }
 
 type aiDnsProviderResult struct {
@@ -196,22 +237,128 @@ func verifyAiTlsIP(ctx context.Context, ip string, host string) (int, bool) {
 	return int(time.Since(started).Milliseconds()), true
 }
 
-func probeSingleAiDnsProvider(parentCtx context.Context, spec aiDnsProviderSpec) aiDnsProviderResult {
-	type targetCheck struct {
-		key    string
-		domain string
-	}
-	targets := []targetCheck{
-		{key: "chatgpt", domain: "chatgpt.com"},
-		{key: "gemini", domain: "gemini.google.com"},
-		{key: "claude", domain: "claude.ai"},
-	}
+type aiTargetCheck struct {
+	key    string
+	domain string
+}
 
+var aiProbeTargets = []aiTargetCheck{
+	{key: "chatgpt", domain: "chatgpt.com"},
+	{key: "gemini", domain: "gemini.google.com"},
+	{key: "claude", domain: "claude.ai"},
+}
+
+func finalizeAiDnsResult(res *aiDnsProviderResult, latSum, latCount int, firstErr string) {
+	if latCount > 0 {
+		res.LatencyMs = latSum / latCount
+	}
+	switch {
+	case res.OkCount >= 2:
+		res.Status = "OK"
+		res.Detail = fmt.Sprintf("%d/%d AI · %d мс", res.OkCount, res.Total, res.LatencyMs)
+	case res.OkCount == 1:
+		res.Status = "PARTIAL"
+		res.Detail = fmt.Sprintf("1/%d AI · %d мс", res.Total, res.LatencyMs)
+	default:
+		res.Status = "DEAD"
+		if firstErr != "" {
+			if len(firstErr) > 48 {
+				firstErr = firstErr[:48]
+			}
+			res.Detail = firstErr
+		} else {
+			res.Detail = "не отвечает"
+		}
+	}
+}
+
+func probeSniIP(parentCtx context.Context, id, name, ip string) aiDnsProviderResult {
 	res := aiDnsProviderResult{
-		ID:    spec.ID,
-		Name:  spec.Name,
-		URL:   spec.URL,
-		Total: len(targets),
+		ID:    id,
+		Name:  name,
+		URL:   "sni://" + ip,
+		Total: len(aiProbeTargets),
+	}
+	var (
+		wg       sync.WaitGroup
+		muLocal  sync.Mutex
+		latSum   int
+		latCount int
+	)
+	wg.Add(len(aiProbeTargets))
+	for _, tgt := range aiProbeTargets {
+		go func(tc aiTargetCheck) {
+			defer wg.Done()
+			cctx, cancel := context.WithTimeout(parentCtx, 2800*time.Millisecond)
+			defer cancel()
+			tlsMs, ok := verifyAiTlsIP(cctx, ip, tc.domain)
+			if !ok {
+				return
+			}
+			muLocal.Lock()
+			res.OkCount++
+			latSum += tlsMs
+			latCount++
+			switch tc.key {
+			case "chatgpt":
+				res.ChatGptOk = true
+			case "gemini":
+				res.GeminiOk = true
+			case "claude":
+				res.ClaudeOk = true
+			}
+			muLocal.Unlock()
+		}(tgt)
+	}
+	wg.Wait()
+	finalizeAiDnsResult(&res, latSum, latCount, "TLS timeout")
+	return res
+}
+
+func probeSniPoolProvider(parentCtx context.Context, spec aiDnsProviderSpec) aiDnsProviderResult {
+	ips := spec.SniIPs
+	if len(ips) == 0 && strings.HasPrefix(strings.ToLower(spec.URL), "sni://") {
+		rawIP := strings.TrimSpace(spec.URL[6:])
+		if rawIP != "" {
+			ips = []string{rawIP}
+		}
+	}
+	if len(ips) == 0 {
+		return aiDnsProviderResult{
+			ID:     spec.ID,
+			Name:   spec.Name,
+			URL:    spec.URL,
+			Total:  len(aiProbeTargets),
+			Status: "DEAD",
+			Detail: "нет IP",
+		}
+	}
+	results := make([]aiDnsProviderResult, len(ips))
+	var wg sync.WaitGroup
+	wg.Add(len(ips))
+	for i, ip := range ips {
+		go func(idx int, candidateIP string) {
+			defer wg.Done()
+			results[idx] = probeSniIP(parentCtx, spec.ID, spec.Name, candidateIP)
+		}(i, ip)
+	}
+	wg.Wait()
+
+	best := results[0]
+	for _, cand := range results[1:] {
+		if cand.OkCount > best.OkCount || (cand.OkCount == best.OkCount && cand.OkCount > 0 && cand.LatencyMs < best.LatencyMs) {
+			best = cand
+		}
+	}
+	return best
+}
+
+func probeDnsUrlOnce(parentCtx context.Context, id, name, serverURL string) aiDnsProviderResult {
+	res := aiDnsProviderResult{
+		ID:    id,
+		Name:  name,
+		URL:   serverURL,
+		Total: len(aiProbeTargets),
 	}
 
 	var (
@@ -221,13 +368,13 @@ func probeSingleAiDnsProvider(parentCtx context.Context, spec aiDnsProviderSpec)
 		latCount int
 		firstErr string
 	)
-	wg.Add(len(targets))
-	for _, tgt := range targets {
-		go func(tc targetCheck) {
+	wg.Add(len(aiProbeTargets))
+	for _, tgt := range aiProbeTargets {
+		go func(tc aiTargetCheck) {
 			defer wg.Done()
 			cctx, cancel := context.WithTimeout(parentCtx, 3800*time.Millisecond)
 			defer cancel()
-			ips, dnsMs, err := queryDnsA(cctx, spec.URL, tc.domain)
+			ips, dnsMs, err := queryDnsA(cctx, serverURL, tc.domain)
 			if err != nil || len(ips) == 0 {
 				muLocal.Lock()
 				if firstErr == "" {
@@ -266,36 +413,31 @@ func probeSingleAiDnsProvider(parentCtx context.Context, spec aiDnsProviderSpec)
 	}
 	wg.Wait()
 
-	if latCount > 0 {
-		res.LatencyMs = latSum / latCount
-	}
-	switch {
-	case res.OkCount >= 2:
-		res.Status = "OK"
-		res.Detail = fmt.Sprintf("%d/%d AI · %d мс", res.OkCount, res.Total, res.LatencyMs)
-	case res.OkCount == 1:
-		res.Status = "PARTIAL"
-		res.Detail = fmt.Sprintf("1/%d AI · %d мс", res.Total, res.LatencyMs)
-	default:
-		res.Status = "DEAD"
-		if firstErr != "" {
-			if len(firstErr) > 48 {
-				firstErr = firstErr[:48]
-			}
-			res.Detail = firstErr
-		} else {
-			res.Detail = "не отвечает"
-		}
-	}
+	finalizeAiDnsResult(&res, latSum, latCount, firstErr)
 	return res
 }
 
+func probeSingleAiDnsProvider(parentCtx context.Context, spec aiDnsProviderSpec) aiDnsProviderResult {
+	if len(spec.SniIPs) > 0 || strings.HasPrefix(strings.ToLower(strings.TrimSpace(spec.URL)), "sni://") {
+		return probeSniPoolProvider(parentCtx, spec)
+	}
+	primary := probeDnsUrlOnce(parentCtx, spec.ID, spec.Name, spec.URL)
+	if primary.OkCount >= 2 || strings.TrimSpace(spec.FallbackURL) == "" {
+		return primary
+	}
+	fallback := probeDnsUrlOnce(parentCtx, spec.ID, spec.Name, spec.FallbackURL)
+	if fallback.OkCount > primary.OkCount || (fallback.OkCount == primary.OkCount && fallback.OkCount > 0 && fallback.LatencyMs < primary.LatencyMs) {
+		return fallback
+	}
+	return primary
+}
+
 // ProbeAiDnsJson performs a parallel 3-stage verification (DoH/DoT/UDP resolve -> sinkhole filter
-// -> TLS SNI verification on ChatGPT, Gemini, Claude) across all built-in SmartDNS providers
-// (plus an optional custom server) and ranks them best-first for AUTO selection.
+// -> TLS SNI verification on ChatGPT, Gemini, Claude, plus GeoHide SNI-proxy pools) across all
+// built-in SmartDNS providers (plus an optional custom server) and ranks them best-first for AUTO selection.
 func ProbeAiDnsJson(customServer string, timeoutMs int) string {
 	if timeoutMs < 2500 {
-		timeoutMs = 5500
+		timeoutMs = 6500
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()

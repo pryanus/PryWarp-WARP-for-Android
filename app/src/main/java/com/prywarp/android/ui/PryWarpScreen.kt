@@ -287,7 +287,7 @@ fun PryWarpScreen(
                 scope.launch {
                     val raw = withContext(Dispatchers.IO) {
                         runCatching {
-                            prywarpcore.Prywarpcore.probeAiDnsJson(settings.aiDnsCustomUrl, 5_500L)
+                            prywarpcore.Prywarpcore.probeAiDnsJson(settings.aiDnsCustomUrl, 6_500L)
                         }.getOrDefault("")
                     }
                     val items = PryWarpVpnService.parseAiDnsProbeResults(raw)
@@ -2209,7 +2209,7 @@ private fun AiDnsTab(
                         PryTextField(
                             value = customDraft,
                             onValueChange = { customDraft = it },
-                            placeholder = "https://dns.example/dns-query или IP",
+                            placeholder = "https://..., tls://..., IP или sni://IP",
                             onDone = { onSaveCustomUrl(customDraft) },
                             modifier = Modifier.weight(1f),
                         )

@@ -71,6 +71,18 @@ object MihomoConfigBuilder {
     private fun sanitizeDnsServer(raw: String): String? {
         val s = raw.trim()
         if (s.isBlank()) return null
+        if (s.startsWith("sni://", ignoreCase = true)) {
+            val ip = s.substring(6).trim()
+            if (ip.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")) &&
+                !ip.startsWith("127.") &&
+                !ip.startsWith("198.18.") &&
+                !ip.startsWith("0.") &&
+                !ip.startsWith("10.")
+            ) {
+                return "sni://$ip"
+            }
+            return null
+        }
         if (s.startsWith("https://", ignoreCase = true) || s.startsWith("tls://", ignoreCase = true)) {
             if (s.contains('\n') || s.contains('\r') || s.contains('"') || s.contains('\'')) return null
             return s
@@ -284,14 +296,30 @@ object MihomoConfigBuilder {
             listOf("77.88.8.8", "https://common.dot.dns.yandex.net/dns-query")
         }
 
-        // DNS with FakeIP + targeted AI SmartDNS nameserver-policy
+        // Detect GeoHide / SNI-proxy mode ("sni://<ipv4>") vs DoH/DoT/UDP SmartDNS
+        val sniProxyIp = if (cleanAiDns != null && cleanAiDns.startsWith("sni://", ignoreCase = true)) {
+            cleanAiDns.substring(6)
+        } else {
+            null
+        }
+        val useHostsForAi = sniProxyIp != null && aiDnsDomains.isNotEmpty()
+
+        if (useHostsForAi) {
+            sb.appendLine("hosts:")
+            for (dom in aiDnsDomains) {
+                sb.appendLine("  \"+.$dom\": $sniProxyIp")
+            }
+            sb.appendLine()
+        }
+
+        // DNS with FakeIP + targeted AI SmartDNS nameserver-policy (or GeoHide hosts mapping)
         sb.appendLine("dns:")
         sb.appendLine("  enable: true")
         sb.appendLine("  ipv6: false")
         sb.appendLine("  listen: 127.0.0.1:10853")
         sb.appendLine("  enhanced-mode: fake-ip")
         sb.appendLine("  fake-ip-range: 198.18.0.1/16")
-        sb.appendLine("  use-hosts: false")
+        sb.appendLine("  use-hosts: ${if (useHostsForAi) "true" else "false"}")
         sb.appendLine("  respect-rules: false")
         sb.appendLine("  fake-ip-filter:")
         sb.appendLine("    - \"+.lan\"")
@@ -331,7 +359,7 @@ object MihomoConfigBuilder {
         for (ns in directNameservers) {
             sb.appendLine("    - $ns")
         }
-        if (cleanAiDns != null && aiDnsDomains.isNotEmpty()) {
+        if (cleanAiDns != null && !useHostsForAi && aiDnsDomains.isNotEmpty()) {
             sb.appendLine("  nameserver-policy:")
             for (dom in aiDnsDomains) {
                 sb.appendLine("    \"+.$dom\":")
