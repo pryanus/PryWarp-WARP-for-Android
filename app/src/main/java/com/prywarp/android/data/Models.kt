@@ -50,15 +50,14 @@ enum class AiDnsProvider(
     val subtitle: String,
 ) {
     OFF("off", "Выключен", "", "Обычный системный DNS"),
-    AUTO("auto", "Авто (лучший живой)", "", "3-этапная проверка DoH + TLS по всем 12 серверам"),
-    GEODEMA("geodema", "Geodema DNS", "https://dns.geodema.love/dns-query", "DoH SmartDNS · ChatGPT, Claude, Spotify, Cursor"),
+    AUTO("auto", "Авто (лучший живой)", "", "3-этапная HTTP-проверка (GPT · Gemini · Claude) без geo-block"),
     PEREVAL("pereval", "Перевал DNS", "https://free.pereval.top/dns-query", "DoH SmartDNS · ChatGPT, Gemini, Claude, DeepL"),
+    WEBSHIFT("webshift", "WebShift DNS", "31.31.207.68", "UDP SmartDNS · ChatGPT, Gemini, Claude, Spotify"),
+    GEODEMA("geodema", "Geodema DNS", "https://dns.geodema.love/dns-query", "DoH SmartDNS · ChatGPT, Claude, Spotify, Cursor"),
     MAGIC("magic", "MagicDNS", "https://dns.magicdns.ru/dns-query", "DoH SmartDNS · ChatGPT, Gemini, Claude"),
-    COMSS("comss", "Comss DNS", "https://dns.comss.one/dns-query", "ChatGPT, Gemini, Claude, Perplexity, Spotify"),
     ZAPRET("zapret", "Zapret DNS", "https://dns.zapret.moe/dns-query", "DoH SNI-прокси для AI и зарубежных сервисов"),
     MALW("malw", "MALW DNS", "https://dns.malw.link/dns-query", "HTTP/2 DoH-резолвер для AI-сервисов"),
-    WEBSHIFT("webshift", "WebShift DNS", "31.31.207.68", "UDP SmartDNS · ChatGPT, Gemini, Claude, Spotify"),
-    XBOX("xbox", "Xbox DNS", "https://xbox-dns.ru/dns-query", "Быстрый SmartDNS для ChatGPT, Spotify, Perplexity"),
+    XBOX("xbox", "Xbox DNS", "https://xbox-dns.ru/dns-query", "SmartDNS для ChatGPT, Spotify, Perplexity"),
     DNS_AI("dns_ai", "DNS-AI", "https://dns.dns-ai.ru/dns-query", "Специализированный DoH для AI-платформ"),
     GEOHIDE_RU("geohide_ru", "GeoHide (RU)", "sni://193.233.112.68", "SNI-прокси (RU) · прямой маршрут через hosts"),
     GEOHIDE_EU("geohide_eu", "GeoHide (EU)", "sni://5.175.161.40", "SNI-прокси (EU) · прямой маршрут через hosts"),
@@ -66,8 +65,10 @@ enum class AiDnsProvider(
     CUSTOM("custom", "Свой DNS", "", "Любой DoH (https://...), DoT (tls://...), IPv4 или sni://IP");
 
     companion object {
-        fun fromKey(key: String?): AiDnsProvider =
-            entries.firstOrNull { it.key == key } ?: OFF
+        fun fromKey(key: String?): AiDnsProvider = when (key) {
+            "comss" -> AUTO
+            else -> entries.firstOrNull { it.key == key } ?: OFF
+        }
     }
 }
 

@@ -403,7 +403,11 @@ object MihomoConfigBuilder {
 
         if (dnsOnlyMode) {
             // Pure Smart AI DNS Switcher mode: zero WARP overhead, all traffic DIRECT with SmartDNS resolution!
+            // Reject QUIC (UDP:443) on SmartDNS AI domains so apps/browsers immediately use TCP:443 SNI-proxy (no QUIC stalls).
             sb.appendLine("rules:")
+            for (dom in aiDnsDomains) {
+                sb.appendLine("  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,$dom)),REJECT")
+            }
             sb.appendLine("  - MATCH,DIRECT")
             return sb.toString()
         }
@@ -465,6 +469,12 @@ object MihomoConfigBuilder {
             sb.appendLine("  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,youtu.be)),REJECT")
             for (ytPkg in DomainDatabase.YOUTUBE_PACKAGES) {
                 sb.appendLine("  - AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,$ytPkg)),REJECT")
+            }
+        }
+        // SmartDNS SNI-proxies work over TCP:443 (TLS/HTTP2) and drop QUIC UDP:443 -> reject UDP:443 for AI DNS domains
+        if (!settings.routeAllSites && aiDnsDomains.isNotEmpty()) {
+            for (dom in aiDnsDomains) {
+                sb.appendLine("  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,$dom)),REJECT")
             }
         }
 

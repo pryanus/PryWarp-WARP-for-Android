@@ -603,10 +603,10 @@ class PryWarpVpnService : VpnService() {
                     }
                 }
                 val (cachedName, cachedUrl) = repo.loadCachedAutoAiDns()
-                if (cachedUrl.isNotBlank()) {
+                if (cachedUrl.isNotBlank() && !cachedUrl.contains("comss.one", ignoreCase = true)) {
                     cachedName.ifBlank { "SmartDNS" } to cachedUrl
                 } else {
-                    AiDnsProvider.COMSS.title to AiDnsProvider.COMSS.url
+                    AiDnsProvider.PEREVAL.title to AiDnsProvider.PEREVAL.url
                 }
             }
             else -> {

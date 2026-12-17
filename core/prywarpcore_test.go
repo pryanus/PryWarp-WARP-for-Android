@@ -1041,8 +1041,8 @@ rules:
 	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
 		t.Fatalf("unmarshal ProbeAiDnsJson: %v", err)
 	}
-	if len(resp.Providers) != 12 {
-		t.Fatalf("expected 12 built-in providers, got %d", len(resp.Providers))
+	if len(resp.Providers) != 11 {
+		t.Fatalf("expected 11 built-in providers, got %d", len(resp.Providers))
 	}
 	t.Logf("BEST AI DNS: ok=%v id=%s url=%s", resp.OK, resp.BestID, resp.BestURL)
 	for _, p := range resp.Providers {
